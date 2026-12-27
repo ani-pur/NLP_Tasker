@@ -104,16 +104,17 @@ def _strike(feed_id: int, url: str, username: str, reason: str):
         applog.event("ics", f"feed {feed_id} ({username}) is not serving a calendar ({reason}), strike {row[0]}/{DEAD_AFTER}", "warn")
 
 
-def _has_pending(cur, feed_id: int) -> bool:
+def _pending(feed_id: int) -> bool:
     """Work that has to happen even when the feed body hasn't changed: a missing assignment counting
     toward deletion, or a course name still waiting to be found."""
     now = _now_utc()
-    cur.execute(
-        "SELECT EXISTS (SELECT 1 FROM ics_imports i LEFT JOIN tasks t ON t.id = i.task_id WHERE i.feed_id = %s AND ("
-        "(t.id IS NOT NULL AND t.task_datetime > %s AND (i.missing_count > 0 OR NOT i.name_resolved)) "
-        "OR (t.id IS NULL AND i.canvas_due_at > %s AND i.missing_count > 0)))",
-        (feed_id, now, now))
-    return cur.fetchone()[0]
+    with _db() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT EXISTS (SELECT 1 FROM ics_imports i LEFT JOIN tasks t ON t.id = i.task_id WHERE i.feed_id = %s AND ("
+            "(t.id IS NOT NULL AND t.task_datetime > %s AND (i.missing_count > 0 OR NOT i.name_resolved)) "
+            "OR (t.id IS NULL AND i.canvas_due_at > %s AND i.missing_count > 0)))",
+            (feed_id, now, now))
+        return cur.fetchone()[0]
 
 
 # --- course names --------------------------------------------------------------------------------------
@@ -385,22 +386,17 @@ def sync_feed(feed_id: int, username: str, url: str, host: str, tz: str, last_ha
     stage("fetching")
     try:
         body = ics_feed.fetch(ics_feed.full_history(url) if first else url)
-        events = ics_feed.parse_events(body)
+        digest = ics_feed.body_hash(body)
+        # the same body as the last sync has been parsed before; only read it again if there's work left on it
+        events = None if digest == last_hash and not _pending(feed_id) else ics_feed.parse_events(body)
     except ics_feed.FeedGone as e:
         return _strike(feed_id, url, username, str(e))
     except ics_feed.FeedTemporary as e:
         applog.event("ics", f"feed {feed_id} ({username}) fetch failed, retrying later: {e}", "warn")
         return _finish(feed_id, url, ok=False, error=str(e)[:200], retry=RETRY_TEMPORARY)
 
-    digest = ics_feed.body_hash(body)
-    if digest == last_hash:
-        with _db() as conn, conn.cursor() as cur:
-            pending = _has_pending(cur, feed_id)
-            if not pending:
-                _finish(feed_id, url, ok=True, digest=digest, cur=cur)
-            conn.commit()
-        if not pending:
-            return
+    if events is None:
+        return _finish(feed_id, url, ok=True, digest=digest)
 
     assignments = ics_feed.to_assignments(events, host, tz)
     resolve_names(host, current_courses(assignments), on_lookup=lambda: stage("naming"))
