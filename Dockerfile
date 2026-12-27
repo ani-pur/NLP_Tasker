@@ -23,5 +23,7 @@ ENV HOME=/home/appuser
 # Expose Flask's default port
 EXPOSE 5000
 
-# 4 workers * 20 threads = 80 requests at a time
-CMD ["gunicorn", "-b", "0.0.0.0:5000", "-w", "4", "--threads", "20", "--worker-class", "gthread", "logic.main:app"]
+# 4 workers * 50 threads = 200 requests at a time. Workers are for computing (one per core of the laptop it runs on),
+# threads for waiting: adding a task holds one for the second or so the LLM takes. Load tested on that laptop: with
+# more threads, page loads get slower; with more workers, nothing gets faster.
+CMD ["gunicorn", "-b", "0.0.0.0:5000", "-w", "4", "--threads", "50", "--worker-class", "gthread", "logic.main:app"]
