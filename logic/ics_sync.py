@@ -68,15 +68,12 @@ def _jitter(base: timedelta) -> timedelta:
 
 def _finish(feed_id: int, url: str, *, ok: bool, digest: str | None = None, error: str | None = None,
             retry: timedelta = SYNC_EVERY, cur=None):
-    """Record how a sync went and when to come back. If the user saved a different link while this
-    sync was running, their link gets synced right away instead (the row's url no longer matches)."""
-    sql = ("UPDATE ics_feeds SET "
-           "sync_stage = NULL, "
-           "next_sync_at = CASE WHEN url = %(url)s THEN now() + %(retry)s ELSE next_sync_at END, "
-           "last_error = CASE WHEN url = %(url)s THEN %(error)s ELSE last_error END "
-           + (", last_hash = CASE WHEN url = %(url)s THEN %(digest)s ELSE last_hash END, "
-              "last_success_at = now(), fail_count = 0 " if ok else "")
-           + "WHERE id = %(id)s")
+    """Record how a sync went and when to come back. If the user saved a different link (or removed the
+    feed) while this sync was running, the url no longer matches and nothing is recorded: the result
+    says nothing about the new link, which is already due and gets synced right away."""
+    sql = ("UPDATE ics_feeds SET sync_stage = NULL, next_sync_at = now() + %(retry)s, last_error = %(error)s "
+           + (", last_hash = %(digest)s, last_success_at = now(), fail_count = 0 " if ok else "")
+           + "WHERE id = %(id)s AND url = %(url)s")
     params = {"url": url, "retry": _jitter(retry), "error": error, "digest": digest, "id": feed_id}
     if cur is not None:
         cur.execute(sql, params)
@@ -107,16 +104,17 @@ def _strike(feed_id: int, url: str, username: str, reason: str):
         applog.event("ics", f"feed {feed_id} ({username}) is not serving a calendar ({reason}), strike {row[0]}/{DEAD_AFTER}", "warn")
 
 
-def _has_pending(cur, feed_id: int) -> bool:
+def _pending(feed_id: int) -> bool:
     """Work that has to happen even when the feed body hasn't changed: a missing assignment counting
     toward deletion, or a course name still waiting to be found."""
     now = _now_utc()
-    cur.execute(
-        "SELECT EXISTS (SELECT 1 FROM ics_imports i LEFT JOIN tasks t ON t.id = i.task_id WHERE i.feed_id = %s AND ("
-        "(t.id IS NOT NULL AND t.task_datetime > %s AND (i.missing_count > 0 OR NOT i.name_resolved)) "
-        "OR (t.id IS NULL AND i.canvas_due_at > %s AND i.missing_count > 0)))",
-        (feed_id, now, now))
-    return cur.fetchone()[0]
+    with _db() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT EXISTS (SELECT 1 FROM ics_imports i LEFT JOIN tasks t ON t.id = i.task_id WHERE i.feed_id = %s AND ("
+            "(t.id IS NOT NULL AND t.task_datetime > %s AND (i.missing_count > 0 OR NOT i.name_resolved)) "
+            "OR (t.id IS NULL AND i.canvas_due_at > %s AND i.missing_count > 0)))",
+            (feed_id, now, now))
+        return cur.fetchone()[0]
 
 
 # --- course names --------------------------------------------------------------------------------------
@@ -213,12 +211,12 @@ def _update(cur, table: str, row_id: int, fields: dict):
                     (*fields.values(), row_id))
 
 
-def reconcile(cur, feed_id: int, username: str, host: str, assignments: list) -> dict | None:
+def reconcile(cur, feed_id: int, username: str, url: str, host: str, assignments: list) -> dict | None:
     """Bring the user's imported tasks in line with the feed. Runs inside the caller's transaction.
-    Returns counts, or None if the feed was switched off meanwhile."""
+    Returns counts, or None if the feed was switched off or given a different link meanwhile."""
     now = _now_utc()
     # lock the feed row: a save/remove from the web waits for this to finish, and vice versa
-    cur.execute("SELECT 1 FROM ics_feeds WHERE id = %s AND disabled_at IS NULL FOR UPDATE", (feed_id,))
+    cur.execute("SELECT 1 FROM ics_feeds WHERE id = %s AND url = %s AND disabled_at IS NULL FOR UPDATE", (feed_id, url))
     if cur.fetchone() is None:
         return None
 
@@ -266,7 +264,7 @@ def reconcile(cur, feed_id: int, username: str, host: str, assignments: list) ->
             color = color_for(a.course_key)
             # same task + reminder rows a typed task gets: a reminder at the due time, and the
             # trigger adds the early one 3h before
-            task_id = tasks_db.insert_task(cur, username, name, a.due_time.strftime("%I:%M %p"), "", a.due_date,
+            task_id = tasks_db.insert_task(cur, username, name, a.due_time, "", a.due_date,
                                            color, None, a.due_utc, a.due_utc)
             cur.execute(
                 "INSERT INTO ics_imports (feed_id, uid, task_id, canvas_due_at, canvas_title, canvas_url, "
@@ -364,7 +362,7 @@ def restore(username: str, import_id: int) -> str | None:
         short, resolved = course_label(_short_names(cur, host, {course_key} if course_key else set()), course_key, None)
         name = ics_feed.task_name(title, short)
         due_date, due_time = ics_feed.to_local(due_utc, tz)
-        task_id = tasks_db.insert_task(cur, username, name, due_time.strftime("%I:%M %p"), "", due_date,
+        task_id = tasks_db.insert_task(cur, username, name, due_time, "", due_date,
                                        color or colors.NO_COLOR, None, due_utc, due_utc)
         _update(cur, "ics_imports", import_id, {"task_id": task_id, "synced_name": name,
                                                 "name_resolved": resolved, "missing_count": 0})
@@ -374,43 +372,38 @@ def restore(username: str, import_id: int) -> str | None:
 
 # --- one feed ------------------------------------------------------------------------------------------
 
-def _stage(feed_id: int, stage: str):
+def _stage(feed_id: int, url: str, stage: str):
     """Which step a first import is on, for the Canvas panel's progress bar."""
     with _db() as conn, conn.cursor() as cur:
-        cur.execute("UPDATE ics_feeds SET sync_stage = %s WHERE id = %s", (stage, feed_id))
+        cur.execute("UPDATE ics_feeds SET sync_stage = %s WHERE id = %s AND url = %s", (stage, feed_id, url))
         conn.commit()
 
 
 def sync_feed(feed_id: int, username: str, url: str, host: str, tz: str, last_hash: str | None):
     started = time.time()
     first = last_hash is None            # new or re-saved link: read the whole term, to find every course
-    stage = (lambda s: _stage(feed_id, s)) if first else (lambda s: None)
+    stage = (lambda s: _stage(feed_id, url, s)) if first else (lambda s: None)
     stage("fetching")
     try:
         body = ics_feed.fetch(ics_feed.full_history(url) if first else url)
-        events = ics_feed.parse_events(body)
+        digest = ics_feed.body_hash(body)
+        # the same body as the last sync has been parsed before; only read it again if there's work left on it
+        events = None if digest == last_hash and not _pending(feed_id) else ics_feed.parse_events(body)
     except ics_feed.FeedGone as e:
         return _strike(feed_id, url, username, str(e))
     except ics_feed.FeedTemporary as e:
         applog.event("ics", f"feed {feed_id} ({username}) fetch failed, retrying later: {e}", "warn")
         return _finish(feed_id, url, ok=False, error=str(e)[:200], retry=RETRY_TEMPORARY)
 
-    digest = ics_feed.body_hash(body)
-    if digest == last_hash:
-        with _db() as conn, conn.cursor() as cur:
-            pending = _has_pending(cur, feed_id)
-            if not pending:
-                _finish(feed_id, url, ok=True, digest=digest, cur=cur)
-            conn.commit()
-        if not pending:
-            return
+    if events is None:
+        return _finish(feed_id, url, ok=True, digest=digest)
 
     assignments = ics_feed.to_assignments(events, host, tz)
     resolve_names(host, current_courses(assignments), on_lookup=lambda: stage("naming"))
     stage("importing")
 
     with _db() as conn, conn.cursor() as cur:
-        stats = reconcile(cur, feed_id, username, host, assignments)
+        stats = reconcile(cur, feed_id, username, url, host, assignments)
         if stats is None:
             conn.rollback()
             return

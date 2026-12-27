@@ -115,6 +115,19 @@ def delProfile():
             except psycopg2.Error as e:
                 print("DB error: ",e)
 
+def _approve(cur, pending_id=None):
+    """Move one pending profile (or, without an id, every one) into users. Returns the usernames moved.
+    Ones that can't be moved stay pending: the username is taken, or something is too long for users."""
+    cur.execute(
+        "WITH moved AS ("
+        "INSERT INTO users (username, pwhash, email) "
+        "SELECT username, password_hash, email FROM pendingapprovals "
+        "WHERE (%(id)s IS NULL OR id = %(id)s) AND length(username) <= 30 AND length(coalesce(email, '')) <= 80 "
+        "ON CONFLICT (username) DO NOTHING RETURNING username) "
+        "DELETE FROM pendingapprovals p USING moved WHERE p.username = moved.username RETURNING p.username",
+        {"id": pending_id})
+    return [r[0] for r in cur.fetchall()]
+
 # approve pending profiles
 def merge_approve():
     print("\n Options: \n \t 1: List pending profiles \n \t 2: Approve and merge manually \n \t 3: Approve and merge all \n \t 4. Exit \n")
@@ -145,11 +158,9 @@ def merge_approve():
                         choice_2 = str(input('Approve? y/n: '))
                         if choice_2 == 'y':
                             index=i[0]  # index of row
-                            cur.execute(f"INSERT INTO users (username, pwhash, email) SELECT username, password_hash, email FROM PendingApprovals WHERE id = {index}")
-                            print(f'Merged {index}')
+                            merged = _approve(cur, index)
                             conn.commit()
-                            cur.execute(f"DELETE FROM pendingapprovals WHERE id = {index};")
-                            conn.commit()
+                            print(f'Merged {index}' if merged else f'[!] {index} NOT merged: username taken, or name/email too long')
                         elif choice_2 == 'n':
                             index=i[0]
                             cur.execute(f"DELETE FROM pendingapprovals WHERE id = {index};")
@@ -168,11 +179,14 @@ def merge_approve():
             with dbConnect() as conn:
                 with conn.cursor() as cur:
                     try:
-                        cur.execute("SELECT * FROM PendingApprovals;")
                         print('\n MERGING INTO TABLE [USERS] \n')
-                        cur.execute(" INSERT INTO users (username, pwhash, email) SELECT username, password_hash, email FROM PendingApprovals ON CONFLICT (username) DO NOTHING;")
-                        print('\n Merged. \n')
+                        merged = _approve(cur)
                         conn.commit()
+                        print('\n Merged:', ', '.join(merged) or 'none', '\n')
+                        cur.execute("SELECT username FROM pendingapprovals ORDER BY id;")
+                        left = [r[0] for r in cur.fetchall()]
+                        if left:
+                            print(' [!] Still pending (username taken, or name/email too long):', ', '.join(left), '\n')
 
                     except psycopg2.Error as e:
                         print("DB error: ", e)

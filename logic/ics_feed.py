@@ -16,6 +16,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
+from functools import cache
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -88,11 +89,18 @@ def full_history(url: str) -> str:
     return url + "?all_events=1"
 
 
+@cache
+def _tls():
+    """Loading the certificates is most of the work of making a client, so it's done once. The client itself
+    is new for every fetch, so one user's Canvas cookies never go along with another's."""
+    return httpx.create_ssl_context()
+
+
 def fetch(url: str) -> str:
     """GET the feed. Returns the body text, or raises FeedGone / FeedTemporary. Redirects are not
     followed: Canvas serves feeds directly, and a redirect could leave the allowed hosts."""
     try:
-        with httpx.Client(timeout=FETCH_TIMEOUT, follow_redirects=False,
+        with httpx.Client(verify=_tls(), timeout=FETCH_TIMEOUT, follow_redirects=False,
                           headers={"User-Agent": USER_AGENT}) as client:
             with client.stream("GET", url) as response:
                 status = response.status_code
