@@ -6,10 +6,13 @@ from logic import applog
 from logic import ics_feed
 from logic import colors
 from logic import ics_sync
+from logic import security
+from logic.security import HOUR, MINUTE
 from zoneinfo import ZoneInfo
-import secrets
+import hashlib
 import os
 from datetime import timedelta
+from functools import lru_cache
 import threading
 import subprocess
 import sys
@@ -27,6 +30,9 @@ VAPID_PUBLIC_KEY = os.environ.get('VAPID_PUBLIC_KEY', '')
 # one clean line per request + one-line events (see applog.py)
 applog.init_app(app)
 
+# rate limits, ending old logins, cookie and page protections (see security.py)
+security.init_app(app)
+
 
 # "request your school" links in the Canvas panel (only UT Dallas is supported for now): a prefilled
 # GitHub issue when TASKER_README_URL is the GitHub repo, and an email to TASKER_ADMIN_EMAIL. Either is
@@ -43,6 +49,39 @@ REQUEST_SCHOOL = {
 @app.context_processor
 def palette():
     return {"task_palette": colors.PALETTE, "no_color": colors.NO_COLOR, "request_school": REQUEST_SCHOOL}
+
+
+# STATIC FILES: url_for('static', ...) adds ?v=<hash of the file>, and a request with that ?v may be kept for
+# a year, so browsers and Cloudflare stop asking for files they already have. An edited file gets a new address.
+@lru_cache
+def _file_hash(path, mtime):
+    with open(path, 'rb') as f:
+        return hashlib.sha256(f.read()).hexdigest()[:10]
+
+@app.url_defaults
+def _static_version(endpoint, values):
+    if endpoint == 'static' and values.get('filename'):
+        path = os.path.join(app.static_folder, values['filename'])
+        try:
+            values['v'] = _file_hash(path, os.path.getmtime(path))
+        except OSError:
+            pass        # no such file: leave the address alone, it's a 404 either way
+
+app.get_send_file_max_age = lambda filename: 365 * 24 * 3600 if request.args.get('v') else None
+
+
+# PAGES AND TASKS: a browser that already has the current version gets a 304 with no body instead of the
+# whole thing again. The ETag comes from the content itself, so it can never be out of date.
+@app.after_request
+def _not_modified(response):
+    if (request.method == 'GET' and response.status_code == 200 and not response.direct_passthrough
+            and not response.cache_control and response.mimetype in ('text/html', 'application/json')
+            and (response.content_length or 0) > 1024):        # not worth it for tiny replies
+        response.cache_control.private = True
+        response.cache_control.no_cache = True      # keep a copy, but always ask first
+        response.add_etag(weak=True)
+        response.make_conditional(request)
+    return response
 
 
 # Detects if the incoming request is from a mobile device by checking the user-agent header for mobile keywords
@@ -159,10 +198,20 @@ def login():
     if request.method == 'POST':
         input_pass = request.form.get('password', '').strip()
         input_username = request.form.get('username', '').strip()
+        # wrong passwords only: a correct one is taken off the count again. A campus or phone network can
+        # share one address, so the limit per address is loose and the one per name and address is tight.
+        name, address = input_username[:60].lower(), security.visitor_address()
+        ticket = security.take((f"login {name} {address}", 10, 15 * MINUTE), (f"login from {address}", 60, 15 * MINUTE),
+                               (f"login as {name}", 100, HOUR))
+        if ticket is None:
+            applog.note(f"login BLOCKED, too many tries: user={input_username[:40]!r}", ok=False)
+            return render_template('dual_login.html', error="Too many attempts. Wait a few minutes and try again."), 429
         user = hasher.verify_login(input_username, input_pass)
         if user:
+            security.undo(ticket, f"login {name} {address}")
             session.permanent = True
             session['username'] = user
+            session['stamp'] = security.login_stamp(user, app.secret_key, fresh=True)
             applog.note(f"login OK user={user!r}", ok=True)
             return redirect(url_for('index'))
 
@@ -185,11 +234,24 @@ def signup():
             applog.note("signup rejected: missing username or password", ok=False)
             return jsonify({"ok": False, "error": "Username and password are required"}), 400
 
-        if len(username) < 3 or len(username) > 50:
-            applog.note(f"signup rejected: username length {len(username)}", ok=False)
-            return jsonify({"ok": False, "error": "Username must be between 3 and 50 characters"}), 400
+        if security.take((f"signup from {security.visitor_address()}", 10, HOUR), ("signup", 60, HOUR)) is None:
+            applog.note("signup BLOCKED: too many from this address, or in total", ok=False)
+            return jsonify({"ok": False, "error": "Too many signups right now. Try again in an hour."}), 429
 
-        if email and '@' not in email:
+        # 30 and 80 are the column sizes in the users table: anything longer could never be approved
+        if len(username) < 3 or len(username) > 30:
+            applog.note(f"signup rejected: username length {len(username)}", ok=False)
+            return jsonify({"ok": False, "error": "Username must be between 3 and 30 characters"}), 400
+
+        if not security.valid_username(username):
+            applog.note("signup rejected: characters not allowed in the username", ok=False)
+            return jsonify({"ok": False, "error": "Usernames can only have letters, numbers, spaces and . _ -"}), 400
+
+        if not security.MIN_PASSWORD <= len(password) <= security.MAX_PASSWORD:
+            applog.note("signup rejected: password too short or too long", ok=False)
+            return jsonify({"ok": False, "error": f"Password must be at least {security.MIN_PASSWORD} characters"}), 400
+
+        if email and ('@' not in email or len(email) > 80):
             applog.note(f"signup rejected: bad email for user={username!r}", ok=False)
             return jsonify({"ok": False, "error": "Invalid email address"}), 400
 
@@ -225,11 +287,16 @@ def forgot_password():
     if request.method == 'POST':
         email = request.form.get('email', '').strip()
 
-        user = hasher.get_user_by_email(email)
+        # counted per address typed in, whether or not it has an account, so this gives nothing away
+        if security.take((f"reset for {email[:80].lower()}", 3, HOUR), (f"reset from {security.visitor_address()}", 10, HOUR),
+                         ("reset", 100, HOUR)) is None:
+            applog.note("reset BLOCKED: too many requests", ok=False)
+            return render_template('forgot_password.html', message="Too many requests. Check your inbox, or try again in an hour."), 429
+        user = hasher.get_user_by_email(email) if email else None
         if user:
-            username = user[0]
+            username, email = user      # the link goes to the address on file
             token = hasher.generate_reset_token(username)
-            reset_url = request.host_url.rstrip('/') + f"/reset-password?token={token}"
+            reset_url = security.site_url() + f"/reset-password?token={token}"
 
             # fire reset email via subprocess (same pattern as signup notification)
             send_email(f"password reset link for {username!r}", "--resetPassword", username, email, reset_url)
@@ -270,9 +337,9 @@ def reset_password():
         error = "Passwords do not match."
         return render_template('reset_password.html', token=token, error=error)
 
-    if len(password) < 6:
-        applog.note("reset rejected: password too short", ok=False)
-        error = "Password must be at least 6 characters."
+    if not security.MIN_PASSWORD <= len(password) <= security.MAX_PASSWORD:
+        applog.note("reset rejected: password too short or too long", ok=False)
+        error = f"Password must be at least {security.MIN_PASSWORD} characters."
         return render_template('reset_password.html', token=token, error=error)
 
     # verify token: checks unused + within 15-min window, marks as used
@@ -346,14 +413,27 @@ def switch_ui(switch_id):
 
 
 
+# what buildUserTzMetadata() in the pages sends. The key names are part of the prompt (llm_vendors.sysPrompt).
+TZ_METADATA_KEYS = ('todaysDate (yyyy/mm/dd): ', 'current time: ', 'current day: ', 'user timezone: ', 'utc_offset_minutes')
+
+def clean_tz_metadata(sent):
+    if not isinstance(sent, dict):
+        return {}
+    return {key: sent[key] for key in TZ_METADATA_KEYS
+            if (isinstance(sent.get(key), str) and len(sent[key]) <= 64)
+            or (type(sent.get(key)) in (int, float) and abs(sent[key]) <= 24 * 60)}
+
+
 @app.route('/tasks', methods=['GET', 'POST'])
 def handle_tasks():
     if 'username' not in session:
         return jsonify({'error': 'Not authenticated'}), 401
     username = session['username']
     if request.method == 'GET':
-        sort_order='default'
-        taskList = tasks.get_all_tasks(username, sort_order)
+        taskList = tasks.get_all_tasks(username)
+        if taskList is None:
+            applog.note("tasks NOT loaded: db read failed", ok=False)
+            return jsonify({'error': "Couldn't load your tasks"}), 500
         return jsonify(taskList)
     elif request.method == 'POST':
         task_data = request.get_json(silent=True)          # task ingest from desktop.html
@@ -365,6 +445,16 @@ def handle_tasks():
             applog.note(f"task rejected: input is {len(str(descriptionLenCheck))} chars (needs 10-200)", ok=False)
             return jsonify({'error': 'Task must be 10 to 200 characters'}), 410
 
+
+        # only what the pages really send goes on to the LLM and the database: the known keys, short values
+        task_data = {'task_description': descriptionLenCheck, 'color': task_data.get('color'),
+                     'notif_time_offset': task_data.get('notif_time_offset', 0),
+                     'notif_absolute_time': task_data.get('notif_absolute_time'),
+                     'reminder_display': task_data.get('reminder_display'),
+                     'user_tz_metadata': clean_tz_metadata(task_data.get('user_tz_metadata'))}
+        if security.take((f"tasks {username}", 30, MINUTE), (f"tasks today {username}", 1000, 24 * HOUR)) is None:
+            applog.note("task rejected: too many in a short time", ok=False)
+            return jsonify({'error': "That's a lot of tasks at once. Wait a minute and try again."}), 429
 
         # color + reminder parsed on frontend, passed alongside tz metadata
         color = colors.clean_color(task_data.get('color'))
@@ -402,16 +492,19 @@ def edit_task(task_id):
         return jsonify({'error': 'Not authenticated'}), 401
     username = session['username']
 
-    data = request.get_json()
-    if not data:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
         return jsonify({'error': 'Invalid task data'}), 400
 
     # direct field edit (no LLM re-extraction): frontend sends resolved fields.
-    task_name = (data.get('task_name') or '').strip()
-    task_description = (data.get('task_description') or '').strip()
+    task_name = str(data.get('task_name') or '').strip()
+    task_description = str(data.get('task_description') or '').strip()
     if not task_name:
         applog.note(f"edit of task {task_id} rejected: no name", ok=False)
         return jsonify({'error': 'Task name is required'}), 400
+    if len(task_name) > 150:
+        applog.note(f"edit of task {task_id} rejected: name is {len(task_name)} chars", ok=False)
+        return jsonify({'error': 'Task name too long (max 150 characters)'}), 400
     if len(task_description) > 200:
         applog.note(f"edit of task {task_id} rejected: description is {len(task_description)} chars", ok=False)
         return jsonify({'error': 'Description too long (max 200 characters)'}), 410
@@ -423,8 +516,12 @@ def edit_task(task_id):
     utc_offset_minutes = tz.get('utc_offset_minutes') if isinstance(tz, dict) else None
     tz_name = tz.get('user timezone: ') if isinstance(tz, dict) else None
 
-    success = tasks.edit_task(username, task_id, task_name, task_time,
-                              task_description, due_date, color, utc_offset_minutes, tz_name)
+    try:
+        success = tasks.edit_task(username, task_id, task_name, task_time,
+                                  task_description, due_date, color, utc_offset_minutes, tz_name)
+    except ValueError:
+        applog.note(f"edit of task {task_id} rejected: unreadable date or time", ok=False)
+        return jsonify({'error': 'Invalid due date or time'}), 400
     if success:
         applog.note(f"task {task_id} edited" + ("" if due_date else " (no due date)"), ok=True)
         return jsonify({'message': 'Task updated successfully.'})
@@ -569,14 +666,15 @@ def push_subscribe():
         return jsonify({'error': 'Not authenticated'}), 401
     username = session['username']
     data = request.get_json()
-    if not data or not data.get('endpoint') or not data.get('keys'):
+    if not isinstance(data, dict) or not isinstance(data.get('keys'), dict) or not security.valid_push_endpoint(data.get('endpoint')):
+        applog.note("push subscription rejected: not a push service address", ok=False)
         return jsonify({'error': 'Invalid subscription data'}), 400
 
     endpoint = data['endpoint']
     p256dh = data['keys'].get('p256dh', '')
     auth = data['keys'].get('auth', '')
 
-    if not p256dh or not auth:
+    if not all(isinstance(k, str) and 0 < len(k) <= 200 for k in (p256dh, auth)):
         return jsonify({'error': 'Missing p256dh or auth keys'}), 400
 
     success = tasks.save_push_subscription(username, endpoint, p256dh, auth)

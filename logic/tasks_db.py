@@ -1,14 +1,16 @@
 import psycopg2
 from psycopg2.pool import ThreadedConnectionPool
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 import json
 import os
 import re
+import select
 from logic import applog
 
-# Initialize shared db connection pool (max 20 connections per worker)
+# Initialize shared db connection pool. maxconn has to be at least gunicorn's --threads (20): a thread that finds
+# no connection left fails the request.
 db_pool = ThreadedConnectionPool(
     minconn=1,
     maxconn=20,
@@ -23,10 +25,38 @@ db_pool = ThreadedConnectionPool(
     keepalives_count=5,
 )
 
+# How many idle connections each worker keeps for the next request. psycopg2's pool closes every
+# connection it gets back beyond `minconn`, so with 1 a busy worker kept opening new ones, which takes
+# longer than most queries and makes the worker's other threads wait. Set here and not in the call above,
+# which would open them all at startup: this way they are only opened when requests really overlap.
+# The limit to stay under is Postgres's max_connections (100), shared by 4 workers per app.
+KEEP_IDLE = 8
+db_pool.minconn = KEEP_IDLE
+
+
+def _hung_up(conn):
+    """True if the server closed this idle connection (e.g. Postgres restarted). Free for a healthy one:
+    nothing should be waiting to be read on an idle connection, except the server's goodbye."""
+    waiting = select.poll()
+    waiting.register(conn, select.POLLIN)
+    if not waiting.poll(0):
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+        conn.rollback()
+        return False
+    except psycopg2.Error:
+        return True
+
+
 # checkout pool connection
 @contextmanager
 def get_db_connection():
     conn = db_pool.getconn()
+    while _hung_up(conn):       # ends at a live one or a new one; if the database is down, getconn() raises
+        db_pool.putconn(conn, close=True)
+        conn = db_pool.getconn()
     try:
         yield conn
     finally:
@@ -48,7 +78,7 @@ def insert_task(cur, username, task_name, task_time, task_description, due_date,
                 reminder_display, task_datetime, notify_at):
     """INSERT one task plus its reminder (when notify_at is known) inside the caller's transaction;
     returns the new task id. Shared by add_task (typed tasks) and the Canvas sync (logic/ics_sync.py).
-    task_time is text like "5:00 PM" or None."""
+    task_time is a datetime.time or None."""
     cur.execute(
         "INSERT INTO tasks (username, "
         "task_name, "
@@ -57,9 +87,7 @@ def insert_task(cur, username, task_name, task_time, task_description, due_date,
         "due_date, "
         "color, "
         "reminder_display, "
-        "task_datetime) VALUES (%s, %s, "
-        "to_timestamp(NULLIF(btrim(%s), ''), 'HH12:MI AM')::time, "
-        "%s, %s, %s, %s, %s) RETURNING tasks.id",
+        "task_datetime) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING tasks.id",
         (username, task_name, task_time, task_description, due_date, color, reminder_display, task_datetime)
     )
     task_id = cur.fetchone()[0]
@@ -70,6 +98,20 @@ def insert_task(cur, username, task_name, task_time, task_description, due_date,
             (username, task_id, notify_at)
         )
     return task_id
+
+
+def ensure_reminder(cur, username, task_id, task_datetime):
+    """Give a task that has no reminder the one every new task gets: at the due time, plus the early one
+    from the trigger. Only what is still ahead, or it would fire the moment it's saved."""
+    now = utc_now()
+    if task_datetime > now:
+        cur.execute(
+            "INSERT INTO notifications (username, task_id, notify_at, early_sent) "
+            "SELECT %(username)s, %(task_id)s, %(at)s, %(early_past)s "
+            "WHERE NOT EXISTS (SELECT 1 FROM notifications WHERE task_id = %(task_id)s)",
+            {"username": username, "task_id": task_id, "at": task_datetime,
+             "early_past": task_datetime - EARLY_REMINDER <= now}
+        )
 
 
 def shift_reminders(cur, username, task_id, delta, new_task_datetime):
@@ -105,29 +147,54 @@ def parse_api_response(jsonInput: str) -> dict:
         raise ValueError(f"Invalid JSON after sanitization: {cleaned!r}") from e
 
 
-def _build_task_datetime(due_date_str, task_time_str, utc_offset_minutes, tz_name=None):
+_TIME = re.compile(r"(\d{1,2})(?::(\d{2}))?(?::\d{2})?\s*(?:([ap])\.?m\.?)?", re.IGNORECASE)
+
+
+def parse_time(text) -> time | None:
+    """"5:00 PM" -> datetime.time, None when there's no time. Also reads the other ways a model may write
+    it ("5:00PM", "5 PM", "5:00 p.m.", "17:00"). Raises ValueError for anything else. The task and its
+    reminders are both built from this one result, so they can't disagree."""
+    if text is None:
+        return None
+    if not isinstance(text, str):
+        raise ValueError(f"not a time: {text!r}")
+    text = text.strip()
+    if text.lower() in ("", "null", "none"):
+        return None
+    m = _TIME.fullmatch(text)
+    if not m or not (m.group(2) or m.group(3)):     # a bare "5" could be either half of the day
+        raise ValueError(f"not a time: {text!r}")
+    hour, minute, half = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").lower()
+    if half:
+        if not 1 <= hour <= 12:
+            raise ValueError(f"not a time: {text!r}")
+        hour = hour % 12 + (12 if half == "p" else 0)
+    return time(hour, minute)
+
+
+def parse_date(text) -> date | None:
+    """"14 Mar 2026" -> datetime.date, None when there's no date. Raises ValueError for anything else."""
+    if not text:
+        return None
+    if not isinstance(text, str):
+        raise ValueError(f"not a date: {text!r}")
+    return datetime.strptime(text.strip(), "%d %b %Y").date()
+
+
+# a task with a date but no time is due at the end of that day
+NO_TIME = time(23, 59)
+
+
+def _build_task_datetime(due_date, task_time, utc_offset_minutes, tz_name=None):
     """Combine due_date + task_time into a single UTC datetime.
 
-    due_date_str: "DD Mon YYYY" e.g. "14 Mar 2026"
-    task_time_str: "HH:MM AM/PM" e.g. "5:00 PM" or None
+    due_date, task_time: datetime.date and datetime.time, either can be None
     utc_offset_minutes: from JS Date.getTimezoneOffset() (e.g. 300 for EST=UTC-5)
     tz_name: the browser's IANA timezone, e.g. "America/Chicago", or None
     """
-    if not due_date_str:
+    if due_date is None:
         return None
-
-    # parse due_date
-    local_dt = datetime.strptime(due_date_str, "%d %b %Y")
-
-    # parse task_time or default to 23:59
-    if task_time_str and task_time_str.strip():
-        try:
-            t = datetime.strptime(task_time_str.strip(), "%I:%M %p")
-            local_dt = local_dt.replace(hour=t.hour, minute=t.minute)
-        except ValueError:
-            local_dt = local_dt.replace(hour=23, minute=59)
-    else:
-        local_dt = local_dt.replace(hour=23, minute=59)
+    local_dt = datetime.combine(due_date, NO_TIME if task_time is None else task_time)
 
     # convert to UTC. Preferred: the timezone name, which gives the offset that applies ON THE DUE DATE.
     # utc_offset_minutes is the browser's offset right now, so across a clock change (DST) it is an
@@ -151,11 +218,15 @@ DEFAULT_NOTIF_OFFSET_HOURS = 3.0
 # add task to db
 def add_task(username: str, jsonInput: str, task_data: dict, color: str = '#FFFFFF',
              notif_time_offset=0, notif_absolute_time=None, reminder_display=None):
+    """Save the task in an LLM reply, with its reminder. Returns the new task id, or None if the database
+    said no. Raises ValueError when the reply can't be used."""
     sendToDb = parse_api_response(jsonInput)
     task_name = sendToDb.get('task_name')
-    task_time = sendToDb.get('task_time')
+    if not isinstance(task_name, str) or not task_name.strip():
+        raise ValueError("no task name in API response")
+    task_time = parse_time(sendToDb.get('task_time'))
     task_description = sendToDb.get('task_description')
-    due_date = sendToDb.get('due_date')
+    due_date = parse_date(sendToDb.get('due_date'))
 
     userInput = task_data.get('task_description')
     user_tz_metadata = task_data.get('user_tz_metadata', {})
@@ -169,24 +240,27 @@ def add_task(username: str, jsonInput: str, task_data: dict, color: str = '#FFFF
     notify_at = None
     if notif_absolute_time and due_date:
         # absolute reminder: "remind at 2:00 PM" → combine with due_date
-        notify_at = _build_task_datetime(due_date, notif_absolute_time, utc_offset_minutes, tz_name)
+        notify_at = _build_task_datetime(due_date, parse_time(notif_absolute_time), utc_offset_minutes, tz_name)
     elif task_datetime_utc is not None:
         # relative reminder: offset hours before task time
         offset_hours = notif_time_offset if notif_time_offset is not None else DEFAULT_NOTIF_OFFSET_HOURS
         try:
             notify_at = task_datetime_utc - timedelta(hours=float(offset_hours))
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             notify_at = task_datetime_utc - timedelta(hours=DEFAULT_NOTIF_OFFSET_HOURS)
 
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             try:
-                task_id = insert_task(cur, username, task_name, task_time, task_description, due_date,
-                                      color, reminder_display, task_datetime_utc, notify_at)
+                # cut to the column sizes: a long value is no reason to lose the task
+                task_id = insert_task(cur, username, task_name[:150], task_time,
+                                      str(task_description)[:500] if task_description else None, due_date, color,
+                                      str(reminder_display)[:10] if reminder_display else None,
+                                      task_datetime_utc, notify_at)
 
                 cur.execute(
                     "INSERT INTO sftdata (username, user_input, api_response, user_tz_metadata) VALUES (%s, %s, %s, %s)",
-                    (username, userInput, jsonInput, str(user_tz_metadata))
+                    (username, userInput, jsonInput[:10000], str(user_tz_metadata)[:10000])
                 )
                 conn.commit()
                 return task_id
@@ -197,7 +271,8 @@ def add_task(username: str, jsonInput: str, task_data: dict, color: str = '#FFFF
 
 
 # fetch tasks from db
-def get_all_tasks(username, sort_order):
+def get_all_tasks(username):
+    """The user's tasks as rows for GET /tasks, or None if the database failed."""
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             try:
@@ -208,7 +283,9 @@ def get_all_tasks(username, sort_order):
                     "tasks.task_name, "
                     "to_char(tasks.task_time, 'HH12:MI AM') AS task_time, "
                     "tasks.task_description, "
-                    "tasks.due_date, "
+                    # the format the templates parse ("Sat, 14 Mar 2026 00:00:00 GMT"), which is what Flask
+                    # turns a date into. Writing it here saves Flask from doing it row by row in Python.
+                    "to_char(tasks.due_date, 'Dy, DD Mon YYYY') || ' 00:00:00 GMT' AS due_date, "
                     "tasks.color, "
                     "tasks.reminder_display, "
                     # templates read rows by position, so new columns only ever go on the end
@@ -226,6 +303,7 @@ def get_all_tasks(username, sort_order):
             except psycopg2.Error as e:
                 applog.event('db', f"get_all_tasks failed for {username}: {e}", 'error')
                 conn.rollback()
+                return None
 
 
 
@@ -234,17 +312,21 @@ def get_all_tasks(username, sort_order):
 # NL parsing: caller passes already-resolved name/desc/time/date/color.
 # Recomputes task_datetime (UTC) and shifts any linked notification's notify_at
 # by the same delta so the reminder keeps its original lead time.
+# Raises ValueError for a date or time it can't read.
 def edit_task(username, task_id, task_name, task_time, task_description,
               due_date, color, utc_offset_minutes=None, tz_name=None):
+    task_time = parse_time(task_time)
+    due_date = parse_date(due_date)
     new_task_datetime = _build_task_datetime(due_date, task_time, utc_offset_minutes, tz_name)
 
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             try:
-                # grab the old datetime first so we can shift the notification by the delta
+                # grab the old datetime first so we can shift the notification by the delta. FOR UPDATE:
+                # two saves at once must not both measure from the same old time and shift it twice.
                 cur.execute(
                     "SELECT task_datetime, EXISTS (SELECT 1 FROM ics_imports WHERE ics_imports.task_id = tasks.id) "
-                    "FROM tasks WHERE username = %s AND id = %s",
+                    "FROM tasks WHERE username = %s AND id = %s FOR UPDATE",
                     (username, task_id)
                 )
                 row = cur.fetchone()
@@ -266,7 +348,7 @@ def edit_task(username, task_id, task_name, task_time, task_description,
                 cur.execute(
                     "UPDATE tasks SET "
                     "task_name = %s, "
-                    "task_time = to_timestamp(NULLIF(btrim(%s), ''), 'HH12:MI AM')::time, "
+                    "task_time = %s, "
                     "task_description = %s, "
                     "due_date = %s, "
                     "color = %s, "
@@ -276,11 +358,17 @@ def edit_task(username, task_id, task_name, task_time, task_description,
                      new_task_datetime, username, task_id)
                 )
 
-                # keep the reminder's lead time: shift notify_at by however much the
-                # task moved. Only possible when both old + new datetimes are known.
-                if old_task_datetime is not None and new_task_datetime is not None:
-                    shift_reminders(cur, username, task_id, new_task_datetime - old_task_datetime,
-                                    new_task_datetime)
+                if new_task_datetime is None:
+                    # the date was removed: nothing left to remind about
+                    cur.execute("DELETE FROM notifications WHERE username = %s AND task_id = %s", (username, task_id))
+                    cur.execute("UPDATE tasks SET reminder_display = NULL WHERE username = %s AND id = %s",
+                                (username, task_id))
+                else:
+                    if old_task_datetime is not None:
+                        # keep the reminder's lead time: shift notify_at by however much the task moved
+                        shift_reminders(cur, username, task_id, new_task_datetime - old_task_datetime,
+                                        new_task_datetime)
+                    ensure_reminder(cur, username, task_id, new_task_datetime)
 
                 conn.commit()
                 return True
@@ -537,16 +625,17 @@ def delete_push_subscription(username: str, endpoint: str):
 
 # add pending signup request
 def add_pending_approval(username: str, password_hash: str, email: str | None = None):
+    """False if the name is taken, by an account or by another signup still waiting, or the write failed."""
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             try:
                 cur.execute(
                     "INSERT INTO pendingapprovals (username, password_hash, email) "
-                    "VALUES (%s, %s, %s)",
-                    (username, password_hash, email)
+                    "SELECT %s, %s, %s WHERE NOT EXISTS (SELECT 1 FROM users WHERE username = %s)",
+                    (username, password_hash, email, username)
                 )
                 conn.commit()
-                return True
+                return cur.rowcount == 1
 
             except psycopg2.Error as e:
                 applog.event('db', f"add_pending_approval failed for {username!r}: {e}", 'error')

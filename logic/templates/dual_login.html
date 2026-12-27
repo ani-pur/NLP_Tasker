@@ -7,18 +7,7 @@
     <meta name="theme-color" content="#111520">
     <title>Login | Tasker</title>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <script src="https://cdn.tailwindcss.com"></script>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-    <script>
-        tailwind.config = {
-            theme: {
-                extend: {
-                    fontFamily: { sans: ['Inter', 'sans-serif'] },
-                    colors: { base: '#111520', accent: '#fcd34d' }
-                }
-            }
-        }
-    </script>
     <style>
         body { background-color: #111520; }
 
@@ -36,6 +25,7 @@
             100% { background-position: 48px 48px; }
         }
     </style>
+  <link rel="stylesheet" href="{{ url_for('static', filename='tailwind/classic.css') }}">
 </head>
 
 <body class="text-slate-300 antialiased selection:bg-accent selection:text-base flex flex-col items-center justify-center min-h-screen py-12 relative overflow-x-hidden">

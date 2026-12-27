@@ -8,27 +8,8 @@
   <title>Dashboard | Tasker.</title>
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 
-  <script src="https://cdn.tailwindcss.com"></script>
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,300..900&family=DM+Sans:wght@300..700&display=swap" rel="stylesheet">
   
-  <script>
-    tailwind.config = {
-      theme: {
-        extend: {
-          fontFamily: { sans: ['DM Sans', 'sans-serif'], serif: ['Fraunces', 'serif'] },
-          colors: { 
-            base: '#121210', 
-            fg: '#e7e5e4',
-            accent: '#ea580c', 
-            'accent-soft': '#431407',
-            muted: '#78716c',
-            card: '#1c1a17',
-            bordercol: '#2e2a27'
-          }
-        }
-      }
-    }
-  </script>
 
   <style>
     body { 
@@ -89,6 +70,8 @@
       box-shadow: 0 4px 16px rgba(234,88,12,0.4);
     }
   </style>
+{% include '_escape.html' %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='tailwind/editorial.css') }}">
 </head>
 <body class="text-fg antialiased selection:bg-accent selection:text-base min-h-screen flex flex-col relative">
 
@@ -360,16 +343,16 @@
               <summary class="flex flex-col gap-1 outline-none cursor-pointer relative z-10 w-full">
                 <div class="flex items-center gap-3">
                   <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${color || '#ea580c'};"></span>
-                  <div class="font-serif font-extrabold text-[1.05rem] leading-tight text-fg truncate">${name}</div>
+                  <div class="font-serif font-extrabold text-[1.05rem] leading-tight text-fg truncate">${escapeHtml(name)}</div>
                 </div>
                 
                 <div class="flex items-center gap-2 mt-2 ml-[18px]">
                   ${fullDateTime ? `<span class="text-[0.65rem] font-bold border px-2.5 py-0.5 rounded-full ${dateStyle}">${fullDateTime}</span>` : ''}
-                  ${reminder_display ? `<span class="text-[0.65rem] font-bold text-amber-500 bg-amber-500/10 border border-amber-500/20 px-2.5 py-0.5 rounded-full uppercase">🔔 ${reminder_display}</span>` : ''}
+                  ${reminder_display ? `<span class="text-[0.65rem] font-bold text-amber-500 bg-amber-500/10 border border-amber-500/20 px-2.5 py-0.5 rounded-full uppercase">🔔 ${escapeHtml(reminder_display)}</span>` : ''}
                 </div>
               </summary>
               <div class="task-details mt-4 text-muted text-[13px] leading-relaxed border-t border-bordercol pt-3 ml-[18px]">
-                ${desc}
+                ${escapeHtml(desc)}
                 <div class="mt-4 flex justify-end gap-2">
                   <button class="text-muted font-medium text-xs hover:text-accent focus:text-accent px-3 py-1.5 rounded-md transition" onclick="event.stopPropagation(); openEdit(${id})">
                     Edit

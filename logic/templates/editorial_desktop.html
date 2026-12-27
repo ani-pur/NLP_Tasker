@@ -470,6 +470,7 @@
       color: #e7e5e4;
     }
   </style>
+{% include '_escape.html' %}
 </head>
 <body>
 
@@ -692,14 +693,14 @@
           <div class="task-header">
             <div>
               <span class="accent-dot" style="background:${color};"></span>
-              <span class="task-name" style="color:${color};">${task_name}</span>
+              <span class="task-name" style="color:${color};">${escapeHtml(task_name)}</span>
             </div>
             <div class="task-badges" style="display:flex;align-items:center;gap:6px;">
-              ${reminder_display ? `<span class="reminder-pill">🔔 ${reminder_display}</span>` : ''}
+              ${reminder_display ? `<span class="reminder-pill">🔔 ${escapeHtml(reminder_display)}</span>` : ''}
               <span class="task-date-pill${isPast ? ' overdue' : ''}">${dueDateDisplay}${task_time ? ' · ' + task_time : ''}</span>
             </div>
           </div>
-          <div class="task-desc">${task_description}</div>
+          <div class="task-desc">${escapeHtml(task_description)}</div>
           <div class="task-footer">
             <button class="delete-btn" onclick="openEdit(${id})">Edit</button>
             <button class="delete-btn" onclick="deleteTask(${id})">Remove</button>

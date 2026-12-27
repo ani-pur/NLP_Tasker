@@ -2,11 +2,17 @@
 
 
 import werkzeug.security as wz
+import hashlib
 import os
 import secrets
+from functools import cache
 import psycopg2
 
-# connect to db
+if __name__ != "__main__":      # the menu at the bottom (run from the CLI) only needs dbConnect()
+    from logic.tasks_db import get_db_connection
+
+# A new connection of its own, for the CLI menu and the sync worker's lock (logic/ics_sync.py).
+# Web requests use the shared pool instead: opening a connection takes far longer than the query.
 def dbConnect():
     return psycopg2.connect(
         dbname = os.environ.get('POSTGRES_DB'),
@@ -45,49 +51,50 @@ def hash_password(password: str):
 # PASSWORD RESET FUNCTIONS
 
 def get_user_by_email(email):
-    """Returns (username, email) if a user with this email exists, else None."""
-    with dbConnect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT username, email FROM users WHERE email = %s;", (email,))
-            return cur.fetchone()
+    """Returns (username, email on file) if a user with this email exists, else None. Upper and lower case
+    don't matter (phones like to capitalize the first letter); an exact match goes first."""
+    with get_db_connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT username, email FROM users WHERE lower(email) = lower(%s) "
+                    "ORDER BY email = %s DESC LIMIT 1;", (email, email))
+        return cur.fetchone()
+
+def _token_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
 
 def generate_reset_token(username):
-    """Generates a secure token, stores it in password_reset_tokens table, returns the token string."""
+    """Generates a secure token and returns it. Only its hash is stored in password_reset_tokens, so nobody
+    who sees the table (or a backup) can use it."""
     token = secrets.token_urlsafe(32)
-    with dbConnect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO password_reset_tokens (token, username) VALUES (%s, %s);",
-                (token, username)
-            )
-            conn.commit()
+    with get_db_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO password_reset_tokens (token, username) VALUES (%s, %s);",
+            (_token_hash(token), username)
+        )
+        conn.commit()
     return token
 
 def verify_reset_token(token):
-    """Checks token is valid, unused, and within 15-min window. Returns username if valid, None otherwise. Marks token as used."""
-    with dbConnect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT username FROM password_reset_tokens WHERE token = %s AND used = FALSE AND created_at > NOW() - INTERVAL '15 minutes';",
-                (token,)
-            )
-            row = cur.fetchone()
-            if row is None:
-                return None
-            cur.execute(
-                "UPDATE password_reset_tokens SET used = TRUE WHERE token = %s;",
-                (token,)
-            )
-            conn.commit()
-            return row[0]
+    """Checks token is valid, unused, and within 15-min window, and marks it as used, in one statement.
+    Returns username if valid, None otherwise."""
+    with get_db_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "UPDATE password_reset_tokens SET used = TRUE "
+            "WHERE token = %s AND used = FALSE AND created_at > NOW() - INTERVAL '15 minutes' "
+            "RETURNING username;",
+            (_token_hash(token),)
+        )
+        row = cur.fetchone()
+        conn.commit()
+    return row[0] if row else None
 
 def update_password(username, new_password):
-    """Hashes and updates the password for a given user."""
+    """Hashes and updates the password for a given user, and voids any other reset links they have.
+    Every login made with the old password ends too (see logic/security.py)."""
     new_hash = wz.generate_password_hash(new_password)
-    with dbConnect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("UPDATE users SET pwhash = %s WHERE username = %s;", (new_hash, username))
-            conn.commit()
+    with get_db_connection() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE users SET pwhash = %s WHERE username = %s;", (new_hash, username))
+        cur.execute("UPDATE password_reset_tokens SET used = TRUE WHERE username = %s AND NOT used;", (username,))
+        conn.commit()
 
 def delProfile():
 
@@ -115,6 +122,19 @@ def delProfile():
 
             except psycopg2.Error as e:
                 print("DB error: ",e)
+
+def _approve(cur, pending_id=None):
+    """Move one pending profile (or, without an id, every one) into users. Returns the usernames moved.
+    Ones that can't be moved stay pending: the username is taken, or something is too long for users."""
+    cur.execute(
+        "WITH moved AS ("
+        "INSERT INTO users (username, pwhash, email) "
+        "SELECT username, password_hash, email FROM pendingapprovals "
+        "WHERE (%(id)s IS NULL OR id = %(id)s) AND length(username) <= 30 AND length(coalesce(email, '')) <= 80 "
+        "ON CONFLICT (username) DO NOTHING RETURNING username) "
+        "DELETE FROM pendingapprovals p USING moved WHERE p.username = moved.username RETURNING p.username",
+        {"id": pending_id})
+    return [r[0] for r in cur.fetchall()]
 
 # approve pending profiles
 def merge_approve():
@@ -146,11 +166,9 @@ def merge_approve():
                         choice_2 = str(input('Approve? y/n: '))
                         if choice_2 == 'y':
                             index=i[0]  # index of row
-                            cur.execute(f"INSERT INTO users (username, pwhash, email) SELECT username, password_hash, email FROM PendingApprovals WHERE id = {index}")
-                            print(f'Merged {index}')
+                            merged = _approve(cur, index)
                             conn.commit()
-                            cur.execute(f"DELETE FROM pendingapprovals WHERE id = {index};")
-                            conn.commit()
+                            print(f'Merged {index}' if merged else f'[!] {index} NOT merged: username taken, or name/email too long')
                         elif choice_2 == 'n':
                             index=i[0]
                             cur.execute(f"DELETE FROM pendingapprovals WHERE id = {index};")
@@ -169,11 +187,14 @@ def merge_approve():
             with dbConnect() as conn:
                 with conn.cursor() as cur:
                     try:
-                        cur.execute("SELECT * FROM PendingApprovals;")
                         print('\n MERGING INTO TABLE [USERS] \n')
-                        cur.execute(" INSERT INTO users (username, pwhash, email) SELECT username, password_hash, email FROM PendingApprovals ON CONFLICT (username) DO NOTHING;")
-                        print('\n Merged. \n')
+                        merged = _approve(cur)
                         conn.commit()
+                        print('\n Merged:', ', '.join(merged) or 'none', '\n')
+                        cur.execute("SELECT username FROM pendingapprovals ORDER BY id;")
+                        left = [r[0] for r in cur.fetchall()]
+                        if left:
+                            print(' [!] Still pending (username taken, or name/email too long):', ', '.join(left), '\n')
 
                     except psycopg2.Error as e:
                         print("DB error: ", e)
@@ -202,26 +223,31 @@ def displayProfiles():
                 print("DB error: ",e)
 
 
+@cache
+def _nobodys_hash():
+    return wz.generate_password_hash(secrets.token_hex())
+
 # AUTHENTICATE LOGIN
 def verify_login(username, input_pass):
-    with dbConnect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT username, pwhash FROM users WHERE username = %s;",
-                (username,)
-            )
-            row = cur.fetchone()
+    with get_db_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT username, pwhash FROM users WHERE username = %s;",
+            (username,)
+        )
+        row = cur.fetchone()
 
-            if row is None:
-                return None  # user doesn't exist
+    # checked after the connection is back in the pool: the hashing is slow on purpose
+    if row is None or not row[1]:
+        # user doesn't exist: take just as long, so the response time doesn't give away which names do
+        wz.check_password_hash(_nobodys_hash(), input_pass)
+        return None
 
-            if wz.check_password_hash(row[1], input_pass):
-                return row[0]  # username
+    if wz.check_password_hash(row[1], input_pass):
+        return row[0]  # username
 
-            return None
+    return None
 
-                
-    
+
 # menu for CRUD operations
 def crudOps():
     while True:

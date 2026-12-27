@@ -1,7 +1,7 @@
 // Shared three.js setup for the phone hero (hero-holo.js, hero-warp.js): a renderer sized to the stage,
 // paused while the stage is off screen, and a full teardown (stop) so the hero switch can swap scenes
 // without leaking WebGL contexts or listeners.
-import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+import * as THREE from '/static/vendor/three-0.160.0.module.min.js?v=1';
 export { THREE };
 
 export const HEX = { blue: '#87CEEB', red: '#f05656', green: '#6CE5A9', pink: '#F8C8DC', orange: '#ff7f00', purple: '#A96CE5', yellow: '#FDDA0D' };
