@@ -228,15 +228,24 @@ def reconcile(cur, feed_id: int, username: str, url: str, host: str, assignments
         "FROM ics_imports i LEFT JOIN tasks t ON t.id = i.task_id WHERE i.feed_id = %s FOR UPDATE OF i",
         (feed_id,))
     existing = {r[1]: Imported(*r) for r in cur.fetchall()}
-    cur.execute("SELECT course_key, color FROM ics_course_colors WHERE feed_id = %s", (feed_id,))
-    course_colors = dict(cur.fetchall())
+    cur.execute("SELECT course_key, color, first_due_at, last_due_at FROM ics_course_colors WHERE feed_id = %s", (feed_id,))
+    rows = cur.fetchall()
+    course_colors = {key: color for key, color, _, _ in rows}
+    known_dates = {key: (first, last) for key, _, first, last in rows}
+    # each course's first and last due date, by this feed or an earlier one (later feeds leave old work out)
+    course_dates = dict(known_dates)
+    for a in assignments:
+        if a.course_key:
+            first, last = course_dates.get(a.course_key, (None, None))
+            course_dates[a.course_key] = (min(first or a.due_utc, a.due_utc), max(last or a.due_utc, a.due_utc))
+    finished = tasks_db.finished_courses(course_dates, now)
 
     def color_for(key):
         """The course's color; a course seen for the first time gets the next one this user isn't using."""
         if not key:
             return colors.NO_COLOR
         if key not in course_colors:
-            used = {c.lower() for c in course_colors.values()}
+            used = {c.lower() for k, c in course_colors.items() if k not in finished}   # theirs are free again
             order = colors.COURSE_ORDER
             course_colors[key] = next((c for c in order if c.lower() not in used), order[len(course_colors) % len(order)])
             cur.execute("INSERT INTO ics_course_colors (feed_id, course_key, color) VALUES (%s, %s, %s) "
@@ -312,6 +321,11 @@ def reconcile(cur, feed_id: int, username: str, url: str, host: str, assignments
         if "task_name" in task:
             stats["renamed"] += 1
         _update(cur, "ics_imports", r.id, imp)
+
+    for key in course_colors:
+        if course_dates.get(key) != known_dates.get(key):
+            cur.execute("UPDATE ics_course_colors SET first_due_at = %s, last_due_at = %s WHERE feed_id = %s AND course_key = %s",
+                        (*course_dates[key], feed_id, key))
 
     # assignments that vanished from the feed: upcoming tasks, and upcoming ones the user deleted (so a
     # gone-for-good assignment drops off their "deleted" list too)
