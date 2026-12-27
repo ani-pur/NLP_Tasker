@@ -185,11 +185,12 @@ def signup():
             applog.note("signup rejected: missing username or password", ok=False)
             return jsonify({"ok": False, "error": "Username and password are required"}), 400
 
-        if len(username) < 3 or len(username) > 50:
+        # 30 and 80 are the column sizes in the users table: anything longer could never be approved
+        if len(username) < 3 or len(username) > 30:
             applog.note(f"signup rejected: username length {len(username)}", ok=False)
-            return jsonify({"ok": False, "error": "Username must be between 3 and 50 characters"}), 400
+            return jsonify({"ok": False, "error": "Username must be between 3 and 30 characters"}), 400
 
-        if email and '@' not in email:
+        if email and ('@' not in email or len(email) > 80):
             applog.note(f"signup rejected: bad email for user={username!r}", ok=False)
             return jsonify({"ok": False, "error": "Invalid email address"}), 400
 

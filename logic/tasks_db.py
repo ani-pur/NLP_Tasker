@@ -591,16 +591,17 @@ def delete_push_subscription(username: str, endpoint: str):
 
 # add pending signup request
 def add_pending_approval(username: str, password_hash: str, email: str | None = None):
+    """False if the name is taken, by an account or by another signup still waiting, or the write failed."""
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             try:
                 cur.execute(
                     "INSERT INTO pendingapprovals (username, password_hash, email) "
-                    "VALUES (%s, %s, %s)",
-                    (username, password_hash, email)
+                    "SELECT %s, %s, %s WHERE NOT EXISTS (SELECT 1 FROM users WHERE username = %s)",
+                    (username, password_hash, email, username)
                 )
                 conn.commit()
-                return True
+                return cur.rowcount == 1
 
             except psycopg2.Error as e:
                 applog.event('db', f"add_pending_approval failed for {username!r}: {e}", 'error')
