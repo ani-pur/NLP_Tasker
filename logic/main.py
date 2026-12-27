@@ -352,8 +352,10 @@ def handle_tasks():
         return jsonify({'error': 'Not authenticated'}), 401
     username = session['username']
     if request.method == 'GET':
-        sort_order='default'
-        taskList = tasks.get_all_tasks(username, sort_order)
+        taskList = tasks.get_all_tasks(username)
+        if taskList is None:
+            applog.note("tasks NOT loaded: db read failed", ok=False)
+            return jsonify({'error': "Couldn't load your tasks"}), 500
         return jsonify(taskList)
     elif request.method == 'POST':
         task_data = request.get_json(silent=True)          # task ingest from desktop.html

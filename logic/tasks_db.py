@@ -197,7 +197,8 @@ def add_task(username: str, jsonInput: str, task_data: dict, color: str = '#FFFF
 
 
 # fetch tasks from db
-def get_all_tasks(username, sort_order):
+def get_all_tasks(username):
+    """The user's tasks as rows for GET /tasks, or None if the database failed."""
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             try:
@@ -208,7 +209,9 @@ def get_all_tasks(username, sort_order):
                     "tasks.task_name, "
                     "to_char(tasks.task_time, 'HH12:MI AM') AS task_time, "
                     "tasks.task_description, "
-                    "tasks.due_date, "
+                    # the format the templates parse ("Sat, 14 Mar 2026 00:00:00 GMT"), which is what Flask
+                    # turns a date into. Writing it here saves Flask from doing it row by row in Python.
+                    "to_char(tasks.due_date, 'Dy, DD Mon YYYY') || ' 00:00:00 GMT' AS due_date, "
                     "tasks.color, "
                     "tasks.reminder_display, "
                     # templates read rows by position, so new columns only ever go on the end
@@ -226,6 +229,7 @@ def get_all_tasks(username, sort_order):
             except psycopg2.Error as e:
                 applog.event('db', f"get_all_tasks failed for {username}: {e}", 'error')
                 conn.rollback()
+                return None
 
 
 
