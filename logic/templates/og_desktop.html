@@ -248,6 +248,7 @@
             }
         }
     </style>
+{% include '_escape.html' %}
 </head>
 <body>
     <div class="glass-container" style="position:relative;">
@@ -444,13 +445,13 @@
                 li.innerHTML = `
                     <details>
                         <summary>
-                            <strong style="color: ${color};">${task_name}</strong>
+                            <strong style="color: ${color};">${escapeHtml(task_name)}</strong>
                             <span style="margin-left:6px; color:#9ca3af; font-size:0.85rem;">${dueDateDisplay}${task_time ? ' ' + task_time : ''}</span>
-                            ${reminder_display ? `<span style="margin-left:8px; font-size:0.8rem; font-weight:600; color:#fbbf24; background:rgba(120,53,15,0.25); border:1px solid rgba(120,53,15,0.4); border-radius:6px; padding:2px 8px;">🔔 ${reminder_display}</span>` : ''}
+                            ${reminder_display ? `<span style="margin-left:8px; font-size:0.8rem; font-weight:600; color:#fbbf24; background:rgba(120,53,15,0.25); border:1px solid rgba(120,53,15,0.4); border-radius:6px; padding:2px 8px;">🔔 ${escapeHtml(reminder_display)}</span>` : ''}
                         </summary>
                         <div style="margin-left: 10px;">
                             <div style="margin: 8px 0; color: #222;">
-                                <div><b>Description:</b> ${task_description}</div>
+                                <div><b>Description:</b> ${escapeHtml(task_description)}</div>
                                 <div><b>Color:</b> <span style="background-color: ${color}; padding: 0 10px; border-radius: 6px;">${color}</span></div>
                             </div>
                             <button onclick="openEdit(${id})" style="background: #4f8cff; color: #fff; border-radius: 8px; border: none; padding: 6px 16px; margin-top: 8px; margin-right: 8px; cursor: pointer;">Edit</button>

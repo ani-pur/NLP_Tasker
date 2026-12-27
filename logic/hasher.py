@@ -2,8 +2,10 @@
 
 
 import werkzeug.security as wz
+import hashlib
 import os
 import secrets
+from functools import cache
 import psycopg2
 
 if __name__ != "__main__":      # the menu at the bottom (run from the CLI) only needs dbConnect()
@@ -56,13 +58,17 @@ def get_user_by_email(email):
                     "ORDER BY email = %s DESC LIMIT 1;", (email, email))
         return cur.fetchone()
 
+def _token_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
 def generate_reset_token(username):
-    """Generates a secure token, stores it in password_reset_tokens table, returns the token string."""
+    """Generates a secure token and returns it. Only its hash is stored in password_reset_tokens, so nobody
+    who sees the table (or a backup) can use it."""
     token = secrets.token_urlsafe(32)
     with get_db_connection() as conn, conn.cursor() as cur:
         cur.execute(
             "INSERT INTO password_reset_tokens (token, username) VALUES (%s, %s);",
-            (token, username)
+            (_token_hash(token), username)
         )
         conn.commit()
     return token
@@ -75,17 +81,19 @@ def verify_reset_token(token):
             "UPDATE password_reset_tokens SET used = TRUE "
             "WHERE token = %s AND used = FALSE AND created_at > NOW() - INTERVAL '15 minutes' "
             "RETURNING username;",
-            (token,)
+            (_token_hash(token),)
         )
         row = cur.fetchone()
         conn.commit()
     return row[0] if row else None
 
 def update_password(username, new_password):
-    """Hashes and updates the password for a given user."""
+    """Hashes and updates the password for a given user, and voids any other reset links they have.
+    Every login made with the old password ends too (see logic/security.py)."""
     new_hash = wz.generate_password_hash(new_password)
     with get_db_connection() as conn, conn.cursor() as cur:
         cur.execute("UPDATE users SET pwhash = %s WHERE username = %s;", (new_hash, username))
+        cur.execute("UPDATE password_reset_tokens SET used = TRUE WHERE username = %s AND NOT used;", (username,))
         conn.commit()
 
 def delProfile():
@@ -215,6 +223,10 @@ def displayProfiles():
                 print("DB error: ",e)
 
 
+@cache
+def _nobodys_hash():
+    return wz.generate_password_hash(secrets.token_hex())
+
 # AUTHENTICATE LOGIN
 def verify_login(username, input_pass):
     with get_db_connection() as conn, conn.cursor() as cur:
@@ -225,8 +237,10 @@ def verify_login(username, input_pass):
         row = cur.fetchone()
 
     # checked after the connection is back in the pool: the hashing is slow on purpose
-    if row is None:
-        return None  # user doesn't exist
+    if row is None or not row[1]:
+        # user doesn't exist: take just as long, so the response time doesn't give away which names do
+        wz.check_password_hash(_nobodys_hash(), input_pass)
+        return None
 
     if wz.check_password_hash(row[1], input_pass):
         return row[0]  # username

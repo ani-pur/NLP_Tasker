@@ -8,19 +8,8 @@
   <title>Tasker.</title>
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 
-  <script src="https://cdn.tailwindcss.com"></script>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
   
-  <script>
-    tailwind.config = {
-      theme: {
-        extend: {
-          fontFamily: { sans: ['Inter', 'sans-serif'] },
-          colors: { base: '#111520', accent: '#fcd34d', 'accent-pressed': '#eab308' }
-        }
-      }
-    }
-  </script>
 
   <style>
     body { 
@@ -80,6 +69,8 @@
       transform: translateY(1px) scale(0.98);
     }
   </style>
+{% include '_escape.html' %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='tailwind/classic.css') }}">
 </head>
 <body class="text-slate-300 antialiased selection:bg-accent selection:text-base min-h-screen flex flex-col">
 
@@ -369,14 +360,14 @@
       li.innerHTML = `
         <details class="group">
           <summary class="flex flex-col gap-1 outline-none cursor-pointer">
-            <div class="font-bold text-[1.05rem] leading-tight" style="color:${color || '#fcd34d'}">${name}</div>
+            <div class="font-bold text-[1.05rem] leading-tight" style="color:${color || '#fcd34d'}">${escapeHtml(name)}</div>
             <div class="flex items-center gap-1.5 mt-0.5">
               ${fullDateTime ? `<span class="text-xs font-medium ${dateStyle}">${fullDateTime}</span>` : ''}
-              ${reminder_display ? `<span class="text-xs font-semibold text-amber-400/80 bg-amber-900/20 border border-amber-800/30 px-1.5 py-0.5 rounded" title="Reminder">🔔 ${reminder_display}</span>` : ''}
+              ${reminder_display ? `<span class="text-xs font-semibold text-amber-400/80 bg-amber-900/20 border border-amber-800/30 px-1.5 py-0.5 rounded" title="Reminder">🔔 ${escapeHtml(reminder_display)}</span>` : ''}
             </div>
           </summary>
           <div class="task-details mt-3 text-slate-400 text-sm leading-relaxed border-t border-slate-800/40 pt-3">
-            ${desc}
+            ${escapeHtml(desc)}
             <div class="mt-4 flex justify-end gap-2">
               <button class="text-accent font-bold text-xs tracking-widest uppercase px-5 py-2.5 bg-accent/10 active:bg-accent/20 rounded-lg transition" onclick="openEdit(${id})">
                 Edit

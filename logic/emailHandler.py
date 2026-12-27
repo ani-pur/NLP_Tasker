@@ -1,3 +1,4 @@
+import html as html_escape
 import smtplib
 from email.message import EmailMessage
 import sys
@@ -138,8 +139,8 @@ if mode == "notifyAdmin":
 
     html = (
         HTML_ADMIN_NOTIFY
-            .replace("${username}", recipientUsername)
-            .replace("${email}", recipientAddress)
+            .replace("${username}", html_escape.escape(recipientUsername))
+            .replace("${email}", html_escape.escape(recipientAddress))
         # more bs to ensure uniqueness
         + f"<!-- tasker-nonce:{notif_uuid} -->"
     )
@@ -155,8 +156,8 @@ elif mode == "resetPassword":
 
     html = (
         HTML_RESET
-            .replace("${username}", recipientUsername)
-            .replace("${reset_url}", resetUrl)
+            .replace("${username}", html_escape.escape(recipientUsername))
+            .replace("${reset_url}", html_escape.escape(resetUrl))
         + f"<!-- tasker-nonce:{notif_uuid} -->"
     )
 
@@ -172,7 +173,7 @@ else:
 
     html = (
         HTML_APPROVED
-            .replace("${username}", recipientUsername)
+            .replace("${username}", html_escape.escape(recipientUsername))
             .replace("${login_url}", LOGIN_URL)
             .replace("${readme_url}", README_URL)
         # more
@@ -182,7 +183,7 @@ else:
     msg.add_alternative(html, subtype="html")
 
 # Send
-with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as smtp:
+with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as smtp:
     smtp.ehlo()
     smtp.starttls()
     smtp.ehlo()

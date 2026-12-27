@@ -3,13 +3,13 @@
 // reminder pill) fade in and orbit it. Scrolling past the hero lifts and fades the scene,
 // and rendering stops once it's out of view.
 // A classic script (not a module) so the page also works opened straight from disk; Three.js is
-// pulled from the CDN with a dynamic import.
+// loaded with a dynamic import.
 let THREE;
 const host = document.getElementById('hero-stage');
 if (host) boot();
 
 async function boot() {
-  THREE = await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js');
+  THREE = await import('/static/vendor/three-0.160.0.module.min.js?v=1');
   const { tier } = window.gpuTier || { tier: 1 };
   const N = [3200, 4200, 5200, 6200][tier];
   window.heroParticles = N;                                     // shown by the page's fps counter
