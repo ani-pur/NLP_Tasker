@@ -266,7 +266,7 @@ def reconcile(cur, feed_id: int, username: str, host: str, assignments: list) ->
             color = color_for(a.course_key)
             # same task + reminder rows a typed task gets: a reminder at the due time, and the
             # trigger adds the early one 3h before
-            task_id = tasks_db.insert_task(cur, username, name, a.due_time.strftime("%I:%M %p"), "", a.due_date,
+            task_id = tasks_db.insert_task(cur, username, name, a.due_time, "", a.due_date,
                                            color, None, a.due_utc, a.due_utc)
             cur.execute(
                 "INSERT INTO ics_imports (feed_id, uid, task_id, canvas_due_at, canvas_title, canvas_url, "
@@ -364,7 +364,7 @@ def restore(username: str, import_id: int) -> str | None:
         short, resolved = course_label(_short_names(cur, host, {course_key} if course_key else set()), course_key, None)
         name = ics_feed.task_name(title, short)
         due_date, due_time = ics_feed.to_local(due_utc, tz)
-        task_id = tasks_db.insert_task(cur, username, name, due_time.strftime("%I:%M %p"), "", due_date,
+        task_id = tasks_db.insert_task(cur, username, name, due_time, "", due_date,
                                        color or colors.NO_COLOR, None, due_utc, due_utc)
         _update(cur, "ics_imports", import_id, {"task_id": task_id, "synced_name": name,
                                                 "name_resolved": resolved, "missing_count": 0})
