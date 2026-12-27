@@ -49,9 +49,11 @@ def hash_password(password: str):
 # PASSWORD RESET FUNCTIONS
 
 def get_user_by_email(email):
-    """Returns (username, email) if a user with this email exists, else None."""
+    """Returns (username, email on file) if a user with this email exists, else None. Upper and lower case
+    don't matter (phones like to capitalize the first letter); an exact match goes first."""
     with get_db_connection() as conn, conn.cursor() as cur:
-        cur.execute("SELECT username, email FROM users WHERE email = %s;", (email,))
+        cur.execute("SELECT username, email FROM users WHERE lower(email) = lower(%s) "
+                    "ORDER BY email = %s DESC LIMIT 1;", (email, email))
         return cur.fetchone()
 
 def generate_reset_token(username):
