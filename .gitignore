@@ -5,3 +5,5 @@
 .claude
 .env
 !docker-compose.dev.yml
+__pycache__/
+*.pyc

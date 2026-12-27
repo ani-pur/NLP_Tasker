@@ -404,6 +404,15 @@ _CURRENT_FEED = ("FROM ics_feeds f WHERE f.username = %s AND (f.disabled_at IS N
                  "ORDER BY (f.disabled_at IS NULL) DESC, f.id DESC LIMIT 1")
 
 
+def finished_courses(dates: dict, now) -> set:
+    """The classes from an earlier semester, given {course: (first due, last due)}: nothing due for three
+    weeks, and another class started after their last work. So they stay listed over the break and go once
+    new ones show up, while a class that is just quiet for a while stays."""
+    return {key for key, (_, last) in dates.items()
+            if last and last < now - timedelta(days=21)
+            and any(first and first > last for first, _ in dates.values())}
+
+
 def get_ics_feed(username: str):
     """What the settings panel shows. Never includes the URL (it's a login token)."""
     with get_db_connection() as conn:
@@ -423,13 +432,15 @@ def get_ics_feed(username: str):
                 if row:
                     # each course with its color, named like its tasks are (the course name, else its code)
                     cur.execute(
-                        "SELECT c.course_key, c.color, n.short_name FROM ics_course_colors c "
+                        "SELECT c.course_key, c.color, n.short_name, c.first_due_at, c.last_due_at FROM ics_course_colors c "
                         "LEFT JOIN course_names n ON n.host = %s AND n.course_key = c.course_key "
                         "WHERE c.feed_id = %s ORDER BY coalesce(n.short_name, c.course_key)",
                         (row[1], row[0])
                     )
+                    rows = cur.fetchall()
+                    finished = finished_courses({key: (first, last) for key, _, _, first, last in rows}, utc_now())
                     courses = [{"key": key, "color": color, "name": short or key.split('/')[0],
-                                "code": key.replace('/', ' / ')} for key, color, short in cur.fetchall()]
+                                "code": key.replace('/', ' / ')} for key, color, short, _, _ in rows if key not in finished]
                     # upcoming Canvas assignments the user deleted, with Canvas's latest title + due date
                     cur.execute(
                         "SELECT i.id, i.canvas_title, coalesce(n.short_name, split_part(i.course_key, '/', 1)), i.canvas_due_at, c.color "
