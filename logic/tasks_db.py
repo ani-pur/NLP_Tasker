@@ -9,7 +9,8 @@ import re
 import select
 from logic import applog
 
-# Initialize shared db connection pool (max 20 connections per worker)
+# Initialize shared db connection pool. maxconn has to be at least gunicorn's --threads (20): a thread that finds
+# no connection left fails the request.
 db_pool = ThreadedConnectionPool(
     minconn=1,
     maxconn=20,
