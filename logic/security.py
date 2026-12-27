@@ -123,10 +123,14 @@ class _Sessions(SecureCookieSessionInterface):
 
 
 # What a page may load and talk to. The pages use inline scripts and onclick, so those stay allowed; scripts
-# from anywhere else, sending data elsewhere, and showing Tasker inside another site are not.
+# from anywhere else, sending data elsewhere, and showing Tasker inside another site are not. Exceptions:
+# - Cloudflare adds its visitor statistics to every page.
+# - Until December 2026 the landing page loaded three.js from jsdelivr. Cloudflare lets browsers keep a script
+#   for a week, so phones may still run one that does. This line can go from February 2027.
 _CSP = "; ".join((
     "default-src 'self'",
-    "script-src 'self' 'unsafe-inline'",
+    "script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com https://cdn.jsdelivr.net/npm/three@0.160.0/",
+    "connect-src 'self' https://cloudflareinsights.com",
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' https://fonts.gstatic.com",
     "img-src 'self' data: blob:",
