@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 import json
 import os
 import re
+import select
 from logic import applog
 
 # Initialize shared db connection pool (max 20 connections per worker)
@@ -23,10 +24,38 @@ db_pool = ThreadedConnectionPool(
     keepalives_count=5,
 )
 
+# How many idle connections each worker keeps for the next request. psycopg2's pool closes every
+# connection it gets back beyond `minconn`, so with 1 a busy worker kept opening new ones, which takes
+# longer than most queries and makes the worker's other threads wait. Set here and not in the call above,
+# which would open them all at startup: this way they are only opened when requests really overlap.
+# The limit to stay under is Postgres's max_connections (100), shared by 4 workers per app.
+KEEP_IDLE = 8
+db_pool.minconn = KEEP_IDLE
+
+
+def _hung_up(conn):
+    """True if the server closed this idle connection (e.g. Postgres restarted). Free for a healthy one:
+    nothing should be waiting to be read on an idle connection, except the server's goodbye."""
+    waiting = select.poll()
+    waiting.register(conn, select.POLLIN)
+    if not waiting.poll(0):
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+        conn.rollback()
+        return False
+    except psycopg2.Error:
+        return True
+
+
 # checkout pool connection
 @contextmanager
 def get_db_connection():
     conn = db_pool.getconn()
+    while _hung_up(conn):       # ends at a live one or a new one; if the database is down, getconn() raises
+        db_pool.putconn(conn, close=True)
+        conn = db_pool.getconn()
     try:
         yield conn
     finally:

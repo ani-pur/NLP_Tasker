@@ -6,7 +6,11 @@ import os
 import secrets
 import psycopg2
 
-# connect to db
+if __name__ != "__main__":      # the menu at the bottom (run from the CLI) only needs dbConnect()
+    from logic.tasks_db import get_db_connection
+
+# A new connection of its own, for the CLI menu and the sync worker's lock (logic/ics_sync.py).
+# Web requests use the shared pool instead: opening a connection takes far longer than the query.
 def dbConnect():
     return psycopg2.connect(
         dbname = os.environ.get('POSTGRES_DB'),
@@ -46,48 +50,41 @@ def hash_password(password: str):
 
 def get_user_by_email(email):
     """Returns (username, email) if a user with this email exists, else None."""
-    with dbConnect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT username, email FROM users WHERE email = %s;", (email,))
-            return cur.fetchone()
+    with get_db_connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT username, email FROM users WHERE email = %s;", (email,))
+        return cur.fetchone()
 
 def generate_reset_token(username):
     """Generates a secure token, stores it in password_reset_tokens table, returns the token string."""
     token = secrets.token_urlsafe(32)
-    with dbConnect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO password_reset_tokens (token, username) VALUES (%s, %s);",
-                (token, username)
-            )
-            conn.commit()
+    with get_db_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO password_reset_tokens (token, username) VALUES (%s, %s);",
+            (token, username)
+        )
+        conn.commit()
     return token
 
 def verify_reset_token(token):
-    """Checks token is valid, unused, and within 15-min window. Returns username if valid, None otherwise. Marks token as used."""
-    with dbConnect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT username FROM password_reset_tokens WHERE token = %s AND used = FALSE AND created_at > NOW() - INTERVAL '15 minutes';",
-                (token,)
-            )
-            row = cur.fetchone()
-            if row is None:
-                return None
-            cur.execute(
-                "UPDATE password_reset_tokens SET used = TRUE WHERE token = %s;",
-                (token,)
-            )
-            conn.commit()
-            return row[0]
+    """Checks token is valid, unused, and within 15-min window, and marks it as used, in one statement.
+    Returns username if valid, None otherwise."""
+    with get_db_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "UPDATE password_reset_tokens SET used = TRUE "
+            "WHERE token = %s AND used = FALSE AND created_at > NOW() - INTERVAL '15 minutes' "
+            "RETURNING username;",
+            (token,)
+        )
+        row = cur.fetchone()
+        conn.commit()
+    return row[0] if row else None
 
 def update_password(username, new_password):
     """Hashes and updates the password for a given user."""
     new_hash = wz.generate_password_hash(new_password)
-    with dbConnect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("UPDATE users SET pwhash = %s WHERE username = %s;", (new_hash, username))
-            conn.commit()
+    with get_db_connection() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE users SET pwhash = %s WHERE username = %s;", (new_hash, username))
+        conn.commit()
 
 def delProfile():
 
@@ -204,24 +201,23 @@ def displayProfiles():
 
 # AUTHENTICATE LOGIN
 def verify_login(username, input_pass):
-    with dbConnect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT username, pwhash FROM users WHERE username = %s;",
-                (username,)
-            )
-            row = cur.fetchone()
+    with get_db_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT username, pwhash FROM users WHERE username = %s;",
+            (username,)
+        )
+        row = cur.fetchone()
 
-            if row is None:
-                return None  # user doesn't exist
+    # checked after the connection is back in the pool: the hashing is slow on purpose
+    if row is None:
+        return None  # user doesn't exist
 
-            if wz.check_password_hash(row[1], input_pass):
-                return row[0]  # username
+    if wz.check_password_hash(row[1], input_pass):
+        return row[0]  # username
 
-            return None
+    return None
 
-                
-    
+
 # menu for CRUD operations
 def crudOps():
     while True:
