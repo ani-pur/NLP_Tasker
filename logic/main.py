@@ -402,16 +402,19 @@ def edit_task(task_id):
         return jsonify({'error': 'Not authenticated'}), 401
     username = session['username']
 
-    data = request.get_json()
-    if not data:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
         return jsonify({'error': 'Invalid task data'}), 400
 
     # direct field edit (no LLM re-extraction): frontend sends resolved fields.
-    task_name = (data.get('task_name') or '').strip()
-    task_description = (data.get('task_description') or '').strip()
+    task_name = str(data.get('task_name') or '').strip()
+    task_description = str(data.get('task_description') or '').strip()
     if not task_name:
         applog.note(f"edit of task {task_id} rejected: no name", ok=False)
         return jsonify({'error': 'Task name is required'}), 400
+    if len(task_name) > 150:
+        applog.note(f"edit of task {task_id} rejected: name is {len(task_name)} chars", ok=False)
+        return jsonify({'error': 'Task name too long (max 150 characters)'}), 400
     if len(task_description) > 200:
         applog.note(f"edit of task {task_id} rejected: description is {len(task_description)} chars", ok=False)
         return jsonify({'error': 'Description too long (max 200 characters)'}), 410
@@ -423,8 +426,12 @@ def edit_task(task_id):
     utc_offset_minutes = tz.get('utc_offset_minutes') if isinstance(tz, dict) else None
     tz_name = tz.get('user timezone: ') if isinstance(tz, dict) else None
 
-    success = tasks.edit_task(username, task_id, task_name, task_time,
-                              task_description, due_date, color, utc_offset_minutes, tz_name)
+    try:
+        success = tasks.edit_task(username, task_id, task_name, task_time,
+                                  task_description, due_date, color, utc_offset_minutes, tz_name)
+    except ValueError:
+        applog.note(f"edit of task {task_id} rejected: unreadable date or time", ok=False)
+        return jsonify({'error': 'Invalid due date or time'}), 400
     if success:
         applog.note(f"task {task_id} edited" + ("" if due_date else " (no due date)"), ok=True)
         return jsonify({'message': 'Task updated successfully.'})
