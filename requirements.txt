@@ -8,4 +8,3 @@ httpx[http2]>=0.28.1,<0.29   # the http2 extra pulls in h2; logic/llm_vendors.py
 psycopg2-binary>=2.9.12,<3
 Werkzeug>=3.1.8,<4
 gunicorn>=26.2.0,<27
-pywebpush>=2.5.0,<3
