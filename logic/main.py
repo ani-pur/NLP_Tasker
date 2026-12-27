@@ -225,9 +225,9 @@ def forgot_password():
     if request.method == 'POST':
         email = request.form.get('email', '').strip()
 
-        user = hasher.get_user_by_email(email)
+        user = hasher.get_user_by_email(email) if email else None
         if user:
-            username = user[0]
+            username, email = user      # the link goes to the address on file
             token = hasher.generate_reset_token(username)
             reset_url = request.host_url.rstrip('/') + f"/reset-password?token={token}"
 
