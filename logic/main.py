@@ -7,9 +7,10 @@ from logic import ics_feed
 from logic import colors
 from logic import ics_sync
 from zoneinfo import ZoneInfo
-import secrets
+import hashlib
 import os
 from datetime import timedelta
+from functools import lru_cache
 import threading
 import subprocess
 import sys
@@ -43,6 +44,39 @@ REQUEST_SCHOOL = {
 @app.context_processor
 def palette():
     return {"task_palette": colors.PALETTE, "no_color": colors.NO_COLOR, "request_school": REQUEST_SCHOOL}
+
+
+# STATIC FILES: url_for('static', ...) adds ?v=<hash of the file>, and a request with that ?v may be kept for
+# a year, so browsers and Cloudflare stop asking for files they already have. An edited file gets a new address.
+@lru_cache
+def _file_hash(path, mtime):
+    with open(path, 'rb') as f:
+        return hashlib.sha256(f.read()).hexdigest()[:10]
+
+@app.url_defaults
+def _static_version(endpoint, values):
+    if endpoint == 'static' and values.get('filename'):
+        path = os.path.join(app.static_folder, values['filename'])
+        try:
+            values['v'] = _file_hash(path, os.path.getmtime(path))
+        except OSError:
+            pass        # no such file: leave the address alone, it's a 404 either way
+
+app.get_send_file_max_age = lambda filename: 365 * 24 * 3600 if request.args.get('v') else None
+
+
+# PAGES AND TASKS: a browser that already has the current version gets a 304 with no body instead of the
+# whole thing again. The ETag comes from the content itself, so it can never be out of date.
+@app.after_request
+def _not_modified(response):
+    if (request.method == 'GET' and response.status_code == 200 and not response.direct_passthrough
+            and not response.cache_control and response.mimetype in ('text/html', 'application/json')
+            and (response.content_length or 0) > 1024):        # not worth it for tiny replies
+        response.cache_control.private = True
+        response.cache_control.no_cache = True      # keep a copy, but always ask first
+        response.add_etag(weak=True)
+        response.make_conditional(request)
+    return response
 
 
 # Detects if the incoming request is from a mobile device by checking the user-agent header for mobile keywords
