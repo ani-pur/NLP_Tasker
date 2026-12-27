@@ -2,7 +2,8 @@
 browsers are told to allow. Wire it up with `security.init_app(app)`.
 
 - Rate limits are shared by all gunicorn workers through a small SQLite file in /tmp (like the vendor files
-  in llm_vendors.py). They start from zero when the container is replaced.
+  in llm_vendors.py). They start from zero when the container is replaced. One machine only: see the notes
+  in gunicorn.conf.py before running Tasker on a second one.
 - Every login carries a stamp made from the user's password hash. Changing the password or deleting the
   account changes the stamp, which ends every login made before.
 """
