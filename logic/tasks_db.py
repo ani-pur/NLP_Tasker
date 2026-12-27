@@ -7,13 +7,18 @@ import json
 import os
 import re
 import select
+import threading
 from logic import applog
 
-# Initialize shared db connection pool. maxconn has to be at least gunicorn's --threads (20): a thread that finds
-# no connection left fails the request.
+# Database connections per worker. Far fewer than threads is fine: a request holds one for about a millisecond,
+# and none at all while it waits for the LLM. When all are taken, the next request waits its turn. Together the
+# workers of every app on this database have to stay under Postgres's max_connections.
+DB_CONNECTIONS = 10
+_free_connections = threading.BoundedSemaphore(DB_CONNECTIONS)
+
 db_pool = ThreadedConnectionPool(
     minconn=1,
-    maxconn=20,
+    maxconn=DB_CONNECTIONS,
     dbname=os.environ.get('POSTGRES_DB'),
     user=os.environ.get('POSTGRES_USER'),
     password=os.environ.get('POSTGRES_PASSWORD'),
@@ -25,13 +30,10 @@ db_pool = ThreadedConnectionPool(
     keepalives_count=5,
 )
 
-# How many idle connections each worker keeps for the next request. psycopg2's pool closes every
-# connection it gets back beyond `minconn`, so with 1 a busy worker kept opening new ones, which takes
-# longer than most queries and makes the worker's other threads wait. Set here and not in the call above,
-# which would open them all at startup: this way they are only opened when requests really overlap.
-# The limit to stay under is Postgres's max_connections (100), shared by 4 workers per app.
-KEEP_IDLE = 8
-db_pool.minconn = KEEP_IDLE
+# psycopg2's pool closes every connection it gets back beyond `minconn`, and opening a new one takes longer than
+# most queries, so it is told to keep them all. Set here and not in the call above, which would open them all at
+# startup: this way they are only opened when requests really overlap.
+db_pool.minconn = DB_CONNECTIONS
 
 
 def _hung_up(conn):
@@ -53,16 +55,17 @@ def _hung_up(conn):
 # checkout pool connection
 @contextmanager
 def get_db_connection():
-    conn = db_pool.getconn()
-    while _hung_up(conn):       # ends at a live one or a new one; if the database is down, getconn() raises
-        db_pool.putconn(conn, close=True)
+    with _free_connections:
         conn = db_pool.getconn()
-    try:
-        yield conn
-    finally:
-        # a connection that broke (DB restart, network drop) is thrown away instead of going back
-        # into the pool, where every later checkout would fail on it
-        db_pool.putconn(conn, close=bool(conn.closed))
+        while _hung_up(conn):       # ends at a live one or a new one; if the database is down, getconn() raises
+            db_pool.putconn(conn, close=True)
+            conn = db_pool.getconn()
+        try:
+            yield conn
+        finally:
+            # a connection that broke (DB restart, network drop) is thrown away instead of going back
+            # into the pool, where every later checkout would fail on it
+            db_pool.putconn(conn, close=bool(conn.closed))
 
 
 def utc_now():
