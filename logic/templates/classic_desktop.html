@@ -210,7 +210,7 @@
         h = h % 12 || 12;
         const display = m > 0 ? `${h}:${String(m).padStart(2,'0')}${period}` : `${h}${period}`;
         const absoluteTime = `${h}:${String(m).padStart(2,'0')} ${period}`;
-        return { offsetHours: null, absoluteTime, display };
+        return { offsetHours: null, absoluteTime, display, at: target.toISOString() };
       }
       // absolute: "remind at 2pm", "remind me at 3:30am"
       const abs = t.match(/(?:remind(?:er)?|notify|alert)\s+(?:me\s+)?at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/);
@@ -492,7 +492,7 @@
       const response = await fetch('/tasks', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ task_description: cleanedDesc, user_tz_metadata: buildUserTzMetadata(), color: color, notif_time_offset: reminder.offsetHours, notif_absolute_time: reminder.absoluteTime, reminder_display: reminder.display })
+        body: JSON.stringify({ task_description: cleanedDesc, user_tz_metadata: buildUserTzMetadata(), color: color, notif_time_offset: reminder.offsetHours, notif_absolute_time: reminder.absoluteTime, notif_at: reminder.at, reminder_display: reminder.display })
       });
       if (response.ok) {
         document.getElementById('taskForm').reset();

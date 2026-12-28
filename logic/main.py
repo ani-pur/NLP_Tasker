@@ -450,6 +450,7 @@ def handle_tasks():
         task_data = {'task_description': descriptionLenCheck, 'color': task_data.get('color'),
                      'notif_time_offset': task_data.get('notif_time_offset', 0),
                      'notif_absolute_time': task_data.get('notif_absolute_time'),
+                     'notif_at': task_data.get('notif_at'),
                      'reminder_display': task_data.get('reminder_display'),
                      'user_tz_metadata': clean_tz_metadata(task_data.get('user_tz_metadata'))}
         if security.take((f"tasks {username}", 30, MINUTE), (f"tasks today {username}", 1000, 24 * HOUR)) is None:
@@ -473,7 +474,8 @@ def handle_tasks():
             task_id = tasks.add_task(username, apiResponse, task_data, color=color,
                                      notif_time_offset=notif_time_offset,
                                      notif_absolute_time=notif_absolute_time,
-                                     reminder_display=reminder_display)
+                                     reminder_display=reminder_display,
+                                     notif_at=task_data['notif_at'])
         except ValueError:
             # the reply itself holds task text, so it stays out of the log
             applog.note("task NOT saved: LLM reply unusable (bad JSON or date)", ok=False)
