@@ -182,6 +182,7 @@ def site_url():
 def init_app(app):
     app.session_interface = _Sessions()
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"       # other sites can't make a logged-in browser change things
+    app.config["SESSION_REFRESH_EACH_REQUEST"] = False  # see _end_old_logins
     app.config["MAX_CONTENT_LENGTH"] = 64 * 1024        # the biggest real request is a couple of KB
 
     @app.before_request
@@ -196,6 +197,10 @@ def init_app(app):
         if stamp is None or not hmac.compare_digest(str(session.get("stamp")), stamp):
             session.pop("username", None)      # the chosen theme stays
             session.pop("stamp", None)
+        elif session.get("day") != (today := int(time.time() // (24 * HOUR))):
+            # a login lasts a week from the last visit. Renewing the cookie once a day is enough for that;
+            # signing a new one for every request took a sixth of Tasker's own time
+            session["day"] = today
 
     @app.before_request
     def _no_null_bytes():

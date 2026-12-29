@@ -279,6 +279,8 @@ def get_all_tasks(username):
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             try:
+                # a single read needs no BEGIN and ROLLBACK around it: one trip to the database instead of three
+                conn.autocommit = True
                 cur.execute(
                     "SELECT "
                     "tasks.id, "
@@ -305,8 +307,10 @@ def get_all_tasks(username):
 
             except psycopg2.Error as e:
                 applog.event('db', f"get_all_tasks failed for {username}: {e}", 'error')
-                conn.rollback()
                 return None
+            finally:
+                if not conn.closed:
+                    conn.autocommit = False     # the next one to get this connection may be writing
 
 
 
