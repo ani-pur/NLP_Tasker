@@ -13,7 +13,7 @@ from logic import applog
 # Database connections per worker. Far fewer than threads is fine: a request holds one for about a millisecond,
 # and none at all while it waits for the LLM. When all are taken, the next request waits its turn. Together the
 # workers of every app on this database have to stay under Postgres's max_connections.
-DB_CONNECTIONS = 10
+DB_CONNECTIONS = 4          # per worker. Load tested: 2 to 20 are equally fast, 4 has the fewest slow answers
 _free_connections = threading.BoundedSemaphore(DB_CONNECTIONS)
 
 db_pool = ThreadedConnectionPool(
@@ -78,10 +78,15 @@ EARLY_REMINDER = timedelta(hours=3)
 
 
 def insert_task(cur, username, task_name, task_time, task_description, due_date, color,
-                reminder_display, task_datetime, notify_at):
-    """INSERT one task plus its reminder (when notify_at is known) inside the caller's transaction;
-    returns the new task id. Shared by add_task (typed tasks) and the Canvas sync (logic/ics_sync.py).
-    task_time is a datetime.time or None."""
+                reminder_display, task_datetime, own_reminder=None, exact=False):
+    """INSERT one task plus its reminders inside the caller's transaction; returns the new task id.
+    Shared by add_task (typed tasks) and the Canvas sync (logic/ics_sync.py).
+    task_time is a datetime.time or None.
+
+    Every task with a date is reminded about at its due time, plus the early one from the trigger (the
+    notification runner leaves that out when it was already past as the task was added). own_reminder is the
+    one the user asked for, on top of those. exact: it's a set moment ("in 30 min") that doesn't move along
+    when the task does."""
     cur.execute(
         "INSERT INTO tasks (username, "
         "task_name, "
@@ -94,11 +99,20 @@ def insert_task(cur, username, task_name, task_time, task_description, due_date,
         (username, task_name, task_time, task_description, due_date, color, reminder_display, task_datetime)
     )
     task_id = cur.fetchone()[0]
-    if notify_at is not None:
+    if task_datetime is not None:
         cur.execute(
             "INSERT INTO notifications (username, task_id, notify_at) "
             "VALUES (%s, %s, %s)",
-            (username, task_id, notify_at)
+            (username, task_id, task_datetime)
+        )
+    # not a second one for the same moment, and none for a moment that's already gone
+    if (own_reminder is not None and own_reminder > utc_now()
+            and (task_datetime is None or own_reminder not in (task_datetime, task_datetime - EARLY_REMINDER))):
+        # early_sent: the trigger gives every row an early reminder, and the task already has one
+        cur.execute(
+            "INSERT INTO notifications (username, task_id, notify_at, early_sent, exact) "
+            "VALUES (%s, %s, %s, TRUE, %s)",
+            (username, task_id, own_reminder, exact)
         )
     return task_id
 
@@ -111,7 +125,7 @@ def ensure_reminder(cur, username, task_id, task_datetime):
         cur.execute(
             "INSERT INTO notifications (username, task_id, notify_at, early_sent) "
             "SELECT %(username)s, %(task_id)s, %(at)s, %(early_past)s "
-            "WHERE NOT EXISTS (SELECT 1 FROM notifications WHERE task_id = %(task_id)s)",
+            "WHERE NOT EXISTS (SELECT 1 FROM notifications WHERE task_id = %(task_id)s AND NOT exact)",
             {"username": username, "task_id": task_id, "at": task_datetime,
              "early_past": task_datetime - EARLY_REMINDER <= now}
         )
@@ -121,14 +135,16 @@ def shift_reminders(cur, username, task_id, delta, new_task_datetime):
     """A task's due time moved by delta: move its reminders with it, keeping their lead time. Call it
     AFTER updating tasks.task_datetime (the early-reminder trigger reads it). A reminder that ends up
     still ahead is re-armed; one that lands in the past is not, or it would fire the moment it's saved.
-    Comparing against a naive UTC "now" matches how notify_at values are written."""
+    Comparing against a naive UTC "now" matches how notify_at values are written.
+    The early reminder belongs to the task's first row (see insert_task), so only that one is re-armed."""
     early_ahead = new_task_datetime is not None and new_task_datetime - EARLY_REMINDER > utc_now()
     cur.execute(
         "UPDATE notifications SET "
         "notify_at = notify_at + %(delta)s, "
         "sent = CASE WHEN notify_at + %(delta)s > %(now)s THEN FALSE ELSE sent END, "
-        "early_sent = CASE WHEN %(early_ahead)s THEN FALSE ELSE early_sent END "
-        "WHERE username = %(username)s AND task_id = %(task_id)s",
+        "early_sent = CASE WHEN %(early_ahead)s AND id = (SELECT min(id) FROM notifications "
+        "WHERE task_id = %(task_id)s AND NOT exact) THEN FALSE ELSE early_sent END "
+        "WHERE username = %(username)s AND task_id = %(task_id)s AND NOT exact",
         {"delta": delta, "now": utc_now(), "early_ahead": early_ahead, "username": username, "task_id": task_id}
     )
 
@@ -216,20 +232,38 @@ def _build_task_datetime(due_date, task_time, utc_offset_minutes, tz_name=None):
     return local_dt
 
 
-DEFAULT_NOTIF_OFFSET_HOURS = 3.0
+
+def parse_moment(value):
+    """The moment of an "in 30 min" reminder as the page sends it ("2026-12-28T15:30:00.000Z"), as naive
+    UTC. None if it isn't one, or is further off than the page allows (24 hours)."""
+    try:
+        moment = datetime.fromisoformat(value)
+        if moment.tzinfo is None:
+            return None
+        moment = moment.astimezone(timezone.utc).replace(tzinfo=None)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return moment if moment < utc_now() + timedelta(hours=25) else None
+
+
+def read_reply(reply: str) -> dict:
+    """The LLM's reply with its time and date as Python has them. Raises ValueError when no task can be made of it."""
+    fields = parse_api_response(reply)
+    name = fields.get('task_name')
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("no task name in API response")
+    fields.update(task_time=parse_time(fields.get('task_time')), due_date=parse_date(fields.get('due_date')))
+    return fields
+
 
 # add task to db
 def add_task(username: str, jsonInput: str, task_data: dict, color: str = '#FFFFFF',
-             notif_time_offset=0, notif_absolute_time=None, reminder_display=None):
-    """Save the task in an LLM reply, with its reminder. Returns the new task id, or None if the database
+             notif_time_offset=0, notif_absolute_time=None, reminder_display=None, notif_at=None):
+    """Save the task in an LLM reply, with its reminders. Returns the new task id, or None if the database
     said no. Raises ValueError when the reply can't be used."""
-    sendToDb = parse_api_response(jsonInput)
-    task_name = sendToDb.get('task_name')
-    if not isinstance(task_name, str) or not task_name.strip():
-        raise ValueError("no task name in API response")
-    task_time = parse_time(sendToDb.get('task_time'))
-    task_description = sendToDb.get('task_description')
-    due_date = parse_date(sendToDb.get('due_date'))
+    sendToDb = read_reply(jsonInput)
+    task_name, task_time = sendToDb['task_name'], sendToDb['task_time']
+    task_description, due_date = sendToDb.get('task_description'), sendToDb['due_date']
 
     userInput = task_data.get('task_description')
     user_tz_metadata = task_data.get('user_tz_metadata', {})
@@ -239,18 +273,20 @@ def add_task(username: str, jsonInput: str, task_data: dict, color: str = '#FFFF
     # build normalized UTC datetime for notifications
     task_datetime_utc = _build_task_datetime(due_date, task_time, utc_offset_minutes, tz_name)
 
-    # compute notify_at
-    notify_at = None
-    if notif_absolute_time and due_date:
-        # absolute reminder: "remind at 2:00 PM" → combine with due_date
-        notify_at = _build_task_datetime(due_date, parse_time(notif_absolute_time), utc_offset_minutes, tz_name)
-    elif task_datetime_utc is not None:
-        # relative reminder: offset hours before task time
-        offset_hours = notif_time_offset if notif_time_offset is not None else DEFAULT_NOTIF_OFFSET_HOURS
+    # the reminder the user asked for, if any. The one at the due time comes on its own (insert_task)
+    own_reminder = parse_moment(notif_at)
+    exact = own_reminder is not None        # "in 30 min": that moment, whatever day the task is due
+    if not exact and notif_absolute_time and due_date:
+        # "remind at 2:00 PM" → that time on the due date
+        reminder_time = parse_time(notif_absolute_time)
+        if reminder_time is not None:
+            own_reminder = _build_task_datetime(due_date, reminder_time, utc_offset_minutes, tz_name)
+    elif not exact and task_datetime_utc is not None:
+        # "30 min before" → offset hours before task time
         try:
-            notify_at = task_datetime_utc - timedelta(hours=float(offset_hours))
+            own_reminder = task_datetime_utc - timedelta(hours=float(notif_time_offset or 0))
         except (ValueError, TypeError, OverflowError):
-            notify_at = task_datetime_utc - timedelta(hours=DEFAULT_NOTIF_OFFSET_HOURS)
+            pass
 
     with get_db_connection() as conn:
         with conn.cursor() as cur:
@@ -259,7 +295,7 @@ def add_task(username: str, jsonInput: str, task_data: dict, color: str = '#FFFF
                 task_id = insert_task(cur, username, task_name[:150], task_time,
                                       str(task_description)[:500] if task_description else None, due_date, color,
                                       str(reminder_display)[:10] if reminder_display else None,
-                                      task_datetime_utc, notify_at)
+                                      task_datetime_utc, own_reminder, exact)
 
                 cur.execute(
                     "INSERT INTO sftdata (username, user_input, api_response, user_tz_metadata) VALUES (%s, %s, %s, %s)",
@@ -279,6 +315,8 @@ def get_all_tasks(username):
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             try:
+                # a single read needs no BEGIN and ROLLBACK around it: one trip to the database instead of three
+                conn.autocommit = True
                 cur.execute(
                     "SELECT "
                     "tasks.id, "
@@ -305,8 +343,10 @@ def get_all_tasks(username):
 
             except psycopg2.Error as e:
                 applog.event('db', f"get_all_tasks failed for {username}: {e}", 'error')
-                conn.rollback()
                 return None
+            finally:
+                if not conn.closed:
+                    conn.autocommit = False     # the next one to get this connection may be writing
 
 
 
@@ -314,7 +354,7 @@ def get_all_tasks(username):
 # Accepts the same field shape the frontend already builds for add, minus the
 # NL parsing: caller passes already-resolved name/desc/time/date/color.
 # Recomputes task_datetime (UTC) and shifts any linked notification's notify_at
-# by the same delta so the reminder keeps its original lead time.
+# by the same delta so the reminder keeps its original lead time ("in 30 min" ones stay put).
 # Raises ValueError for a date or time it can't read.
 def edit_task(username, task_id, task_name, task_time, task_description,
               due_date, color, utc_offset_minutes=None, tz_name=None):

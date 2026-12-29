@@ -937,7 +937,7 @@
         h = h % 12 || 12;
         const display = m > 0 ? `${h}:${String(m).padStart(2,'0')}${period}` : `${h}${period}`;
         const absoluteTime = `${h}:${String(m).padStart(2,'0')} ${period}`;
-        return { offsetHours: null, absoluteTime, display };
+        return { offsetHours: null, absoluteTime, display, at: target.toISOString() };
       }
       const abs = t.match(/(?:remind(?:er)?|notify|alert)\s+(?:me\s+)?at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/);
       if (abs && +abs[1] >= 1 && +abs[1] <= 12 && (!abs[2] || +abs[2] < 60)) {
@@ -1548,7 +1548,7 @@
           user_tz_metadata: buildUserTzMetadata(),
           color: color,
           notif_time_offset: reminder.offsetHours,
-          notif_absolute_time: reminder.absoluteTime,
+          notif_absolute_time: reminder.absoluteTime, notif_at: reminder.at,
           reminder_display: reminder.display
         })
       }).catch(err => err);                    // an Error: no reply (offline, or timed out)

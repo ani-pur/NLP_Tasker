@@ -4,6 +4,7 @@ from datetime import date,datetime
 from openai import OpenAI, APITimeoutError, APIConnectionError
 from google import genai
 import time
+from collections import deque
 from textwrap import dedent
 import os
 import threading
@@ -25,6 +26,20 @@ GEMINI_MODEL = "gemini-3-flash-preview"
 GEMINI_THINKING_LEVEL = "minimal"    
 GEMINI_TEMPERATURE = 0.1
 
+# --- how much each vendor gets before new tasks go to the other one: (calls, in how many seconds) ---
+# A bit under what the accounts allow (Dec 2026), so we move over before a task is refused:
+#   gemini: 1,000 a minute and 10,000 a day, minus our own warmup pings (720 a day from every worker)
+#   openai: 2M tokens a minute, which runs out before its 5,000 calls: about 2,700 tasks at 740 tokens each
+# Every worker counts only its own calls, in memory, against an equal share of these. A shared count in a file was
+# exact, but in a rush tasks waited up to a second for their turn at it.
+MACHINES = max(1, int(os.environ.get("TASKER_MACHINES") or 1))
+WORKERS = int(os.environ.get("WEB_CONCURRENCY") or 4)     # on this machine. gunicorn starts as many as this says
+VENDOR_LIMITS = {
+    "gemini": ((900, 60), (max(500, 9400 - 720 * WORKERS * MACHINES), 24 * 3600)),
+    "openai": ((2400, 60),),
+}
+_REST_AFTER_429 = 5         # seconds a worker leaves a vendor alone after it said "too many requests"
+
 def currentTime():
     # returns current local time formatted for logs as: [HH:MM:SS AM/PM]
     return f"[{datetime.now().strftime('%a %b %d %Y %I:%M:%S %p')}]"
@@ -32,13 +47,13 @@ def currentTime():
 # using a custom httpx client cuz apparently a good chunk of the API "warmup" is actually just opening sockets and TLS handshakes (which add more time on top of loading the model) ((DISCLAIMER: according to gpt and gemini lol))
 # seems to work, has mostly fixed warmup issues in combination with the keep_warm_loop() implementation [defined below in module]
 
-# HTTP/2 on both vendor clients: concurrent requests in one worker share the one warm connection instead
-# of opening extra cold ones, and a request that hits _TIMEOUT can be cancelled without closing it.
-# The catch: the vendors retire an HTTP/2 connection after about an hour, and httpcore only notices a
-# server-closed HTTP/2 connection when it next uses it (for HTTP/1.1 it checks first). So each worker
-# replaces its own connections every _RECONNECT_AFTER, and a call that still lands on a dead connection
-# is retried once (_with_retry).
-http_client=httpx.Client(http2=True, limits=httpx.Limits(max_keepalive_connections=20, keepalive_expiry=140.0)) # keepalive_expiry MUST be greater than keep_warm_loop() SLEEP
+# HTTP/1.1 on purpose, so every running call has a connection to itself. With HTTP/2 all threads of a worker shared
+# one, and it broke when many used it at once (ReadError, errno 11): every call on it had to be asked again. Load
+# tested at 60-100 tasks a second, shared -> own connections, slowest 5%: gemini 1.6 s -> 0.9 s, openai 2.1 s -> 1.3 s.
+# They stay open for the next calls. The vendors close idle ones sooner or later, so each worker replaces its own
+# every _RECONNECT_AFTER, and a call that still lands on a dead one is retried once (_with_retry).
+_CONNECTIONS = httpx.Limits(max_keepalive_connections=50, keepalive_expiry=140.0)   # expiry MUST be greater than keep_warm_loop() SLEEP
+http_client=httpx.Client(limits=_CONNECTIONS)
 
 # Every call to either vendor (warmup pings AND real requests) gets this timeout and no SDK
 # retries, so a dead or crawling vendor fails fast and the fallback / the user's "try again" kicks in.
@@ -52,7 +67,7 @@ gemini_api_key=os.environ.get('GEMINI_API_KEY')
 # Same keepalive treatment as openai above. Left alone, the SDK's own client drops idle connections
 # after 5s, so every warmup ping (and most real requests) would redo DNS + TCP + TLS first.
 # A separate client rather than sharing http_client: the SDK closes the client it is given when it shuts down.
-gemini_http_client=httpx.Client(http2=True, limits=httpx.Limits(max_keepalive_connections=20, keepalive_expiry=140.0)) # keepalive_expiry MUST be greater than keep_warm_loop() SLEEP
+gemini_http_client=httpx.Client(limits=_CONNECTIONS)
 gemini_client = genai.Client(
     api_key=gemini_api_key,
     http_options=genai.types.HttpOptions(
@@ -78,8 +93,8 @@ _SLOW_THRESHOLD = 3.0       # seconds — only colors the request log line now, 
 # active vendor simply held.
 _TRACE = os.environ.get("WARMUP_TRACE", "").lower() in ("1", "true", "yes")
 _MARGIN = 0.3               # seconds — the inactive vendor must beat the active one by more than this to win a round
-_SWAP_AFTER = 3             # consecutive rounds the inactive vendor must win before flipping
-_WIPE_AFTER = 3             # consecutive rounds the active vendor must win before erasing the inactive one's streak
+_SWAP_AFTER = max(3, WORKERS * 3 // 4)      # consecutive rounds the inactive vendor must win before flipping: about 90 seconds
+_WIPE_AFTER = _SWAP_AFTER   # consecutive rounds the active vendor must win before erasing the inactive one's streak
 # Each warmup cycle is one round between the two vendors:
 #   - inactive vendor wins if it answered more than _MARGIN faster, or the active one failed and it didn't.
 #   - otherwise the active vendor wins (including when both fail).
@@ -88,8 +103,8 @@ _WIPE_AFTER = 3             # consecutive rounds the active vendor must win befo
 #   - active-wins streak hits _WIPE_AFTER   -> wipe an unfinished inactive-wins streak.
 # Why two counters instead of "reset on any active win": one fluky round shouldn't erase
 # 2 legitimate rounds of evidence — recovery has to be sustained too.
-# Cadence note: 4 gunicorn workers share these counters under one fcntl lock, so streaks
-# accumulate across workers (effective sample interval ~30s, not 120s per worker).
+# Cadence note: all gunicorn workers share these counters under one fcntl lock, so streaks
+# accumulate across workers (with 8 workers a round every ~15s, not every 120s).
 
 
 def _claim_worker_number() -> int:
@@ -283,7 +298,7 @@ def _close_idle_connections(vendor: str):
 
 def _is_dead_connection(error: Exception) -> bool:
     """True when a call failed because the kept-alive connection had already been closed by the other
-    side (Broken pipe, Connection reset, an HTTP/2 protocol error). That fails at once, and a second try
+    side (Broken pipe, Connection reset). That fails at once, and a second try
     opens a new connection. Not a timeout (a slow vendor must not get a second 3s) and not a failure to
     connect at all (DNS down, network unreachable), where trying again changes nothing."""
     cause = error.__cause__ if isinstance(error, APIConnectionError) and error.__cause__ else error
@@ -385,7 +400,7 @@ def warmupCall():
     on_new_connection = [v for v, new in (("openai", openai_new), ("gemini", gemini_new)) if new]
     unscored = bool(on_new_connection) and openai_latency is not None and gemini_latency is not None
 
-    # Single fcntl lock guards the whole read-modify-write of the streaks file so 4 workers
+    # Single fcntl lock guards the whole read-modify-write of the streaks file so the workers
     # can't race and undercount/overcount toward the swap threshold.
     lock_fd = os.open(_STREAKS_FILE + ".lock", os.O_CREAT | os.O_RDWR)
     try:
@@ -468,7 +483,7 @@ def warmupCall():
 # Warmup cost math (24/7) — now pings BOTH vendors each cycle:
 #  120s sleep => 30 calls/hour/worker => 720 calls/day/worker (per vendor)
 #  ~30-day month => 21,600 calls/month/worker (per vendor)
-#  4 workers => 86,400 warmup calls/month (per vendor), 172,800 total
+#  8 workers => 172,800 warmup calls/month (per vendor)
 #
 # OpenAI pricing: $0.40 / 1M input, $1.60 / 1M output => ~$1.3/mo
 # Gemini pricing: free tier covers warmup volume easily
@@ -525,33 +540,77 @@ class LLMUnavailable(Exception):
     """Both vendors failed (or timed out) on a real request."""
 
 
+_resting = {}               # vendor -> when this worker may use it again (time.monotonic)
+_calls = {vendor: deque() for vendor in VENDOR_LIMITS}      # when this worker's recent calls were made
+_calls_lock = threading.Lock()
+
+
+def _has_room(vendor: str) -> bool:
+    """Counts one call for this vendor, or says no if this worker's share of its limit is used up. A sliding
+    window: with a share of 225 a minute, there is room if the 225th last call is over a minute old."""
+    now, calls = time.monotonic(), _calls[vendor]
+    with _calls_lock:
+        if now < _resting.get(vendor, 0):
+            return False
+        for limit, seconds in VENDOR_LIMITS[vendor]:
+            share = max(1, limit // (WORKERS * MACHINES))
+            if len(calls) >= share and calls[-share] > now - seconds:
+                return False
+        calls.append(now)
+        while calls[0] < now - 24 * 3600:       # no limit looks further back
+            calls.popleft()
+    return True
+
+
+def _pick_vendor() -> tuple[str, bool]:
+    """The vendor for the next task, and whether it's overflow. Normally the active one. When that is full, the
+    other one takes the extra tasks, so both work at the same time. When both are full the active one is tried
+    anyway: our limits are lower than the real ones, and a task that may work beats one we refuse ourselves."""
+    active = _get_active_vendor()
+    other = "gemini" if active == "openai" else "openai"
+    if not _has_room(active) and _has_room(other):
+        return other, True
+    return active, False
+
+
+def _ask(vendor: str, full_input: str, check) -> str:
+    result = _call_openai(sysPrompt, full_input) if vendor == "openai" else _call_gemini(sysPrompt, full_input)
+    if check:
+        check(result)
+    return result
+
+
 # pass to api
-def postRequest(username: str, userInput: dict) -> str:
-    """ username only used for printing logs so i know whos adding tasks (can't see contents of task dw if anyone ends up reading for some reason)"""
+def postRequest(username: str, userInput: dict, check=None) -> str:
+    """ username only used for printing logs so i know whos adding tasks (can't see contents of task dw if anyone ends up reading for some reason)
+
+    check raises ValueError for a reply no task can be made of. Then the other vendor is asked too: some sentences
+    trip up one of them every time. If its reply is no good either, the ValueError goes to the caller."""
 
     stringInput = "\n ### [USER INPUT BEGINS] ### \n" + str(userInput["task_description"])
     start_time=time.time()
     userTzData=userInput.get("user_tz_metadata")
 
     full_input = stringInput + " \n [USER TIMEZONE METADATA] \n" + str(userTzData)
-    vendor = _get_active_vendor()
+    vendor, overflow = _pick_vendor()
     fell_back = False
 
     try:
-        if vendor == "openai":
-            result = _call_openai(sysPrompt, full_input)
-        else:
-            result = _call_gemini(sysPrompt, full_input)
+        result = _ask(vendor, full_input, check)
     except Exception as e:
-        # active vendor failed on a real request — try the other one so user isn't left hanging
+        # the vendor failed on a real request — try the other one so user isn't left hanging
         fallback = "gemini" if vendor == "openai" else "openai"
-        applog.event('llm', f"{vendor} request: {_describe_error(e)}, falling back to {fallback}", 'warn')
+        if 429 in (getattr(e, "status_code", None), getattr(e, "code", None)):
+            _resting[vendor] = time.monotonic() + _REST_AFTER_429
+        _has_room(fallback)         # only to count it; this is the last chance, so it's tried either way
+        # a ValueError quotes the reply, and that is the user's task: not in the log
+        why = "reply unusable" if isinstance(e, ValueError) else _describe_error(e)
+        applog.event('llm', f"{vendor} request: {why}, falling back to {fallback}", 'warn')
         fell_back = True
         try:
-            if fallback == "openai":
-                result = _call_openai(sysPrompt, full_input)
-            else:
-                result = _call_gemini(sysPrompt, full_input)
+            result = _ask(fallback, full_input, check)
+        except ValueError:
+            raise
         except Exception as fallback_error:
             applog.event('llm', f"{fallback} fallback too: {_describe_error(fallback_error)}", 'error')
             raise LLMUnavailable(f"{vendor} and {fallback} both failed") from fallback_error
@@ -559,7 +618,7 @@ def postRequest(username: str, userInput: dict) -> str:
 
     internalClock = time.time() - start_time
     # rides on the request's log line; red when it was slow or needed the fallback
-    applog.note(f"{vendor} {internalClock:.2f}s" + (" via fallback" if fell_back else ""),
+    applog.note(f"{vendor} {internalClock:.2f}s" + (" via fallback" if fell_back else " overflow" if overflow else ""),
                 ok=False if fell_back or internalClock >= _SLOW_THRESHOLD else None)
 
     return result

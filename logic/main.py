@@ -450,6 +450,7 @@ def handle_tasks():
         task_data = {'task_description': descriptionLenCheck, 'color': task_data.get('color'),
                      'notif_time_offset': task_data.get('notif_time_offset', 0),
                      'notif_absolute_time': task_data.get('notif_absolute_time'),
+                     'notif_at': task_data.get('notif_at'),
                      'reminder_display': task_data.get('reminder_display'),
                      'user_tz_metadata': clean_tz_metadata(task_data.get('user_tz_metadata'))}
         if security.take((f"tasks {username}", 30, MINUTE), (f"tasks today {username}", 1000, 24 * HOUR)) is None:
@@ -464,19 +465,18 @@ def handle_tasks():
 
         # api call, response JSON from api call to be passed to tasks module
         try:
-            apiResponse = api.postRequest(username, task_data)
-        except api.LLMUnavailable:
-            applog.note("task NOT saved: both LLM vendors failed or timed out", ok=False)
-            return jsonify({'error': "Tasker couldn't process that right now, try again"}), 503
-
-        try:
+            apiResponse = api.postRequest(username, task_data, check=tasks.read_reply)
             task_id = tasks.add_task(username, apiResponse, task_data, color=color,
                                      notif_time_offset=notif_time_offset,
                                      notif_absolute_time=notif_absolute_time,
-                                     reminder_display=reminder_display)
+                                     reminder_display=reminder_display,
+                                     notif_at=task_data['notif_at'])
+        except api.LLMUnavailable:
+            applog.note("task NOT saved: both LLM vendors failed or timed out", ok=False)
+            return jsonify({'error': "Tasker couldn't process that right now, try again"}), 503
         except ValueError:
             # the reply itself holds task text, so it stays out of the log
-            applog.note("task NOT saved: LLM reply unusable (bad JSON or date)", ok=False)
+            applog.note("task NOT saved: neither LLM's reply was usable (bad JSON or date)", ok=False)
             return jsonify({'error': "Couldn't work out a task from that, try rewording it"}), 502
         if task_id is None:
             applog.note("task NOT saved: db write failed", ok=False)
