@@ -4,6 +4,7 @@ from datetime import date,datetime
 from openai import OpenAI, APITimeoutError, APIConnectionError
 from google import genai
 import time
+from collections import deque
 from textwrap import dedent
 import os
 import threading
@@ -24,6 +25,20 @@ OPENAI_VERBOSITY = "low"
 GEMINI_MODEL = "gemini-3-flash-preview"
 GEMINI_THINKING_LEVEL = "minimal"    
 GEMINI_TEMPERATURE = 0.1
+
+# --- how much each vendor gets before new tasks go to the other one: (calls, in how many seconds) ---
+# A bit under what the accounts allow (Dec 2026), so we move over before a task is refused:
+#   gemini: 1,000 a minute and 10,000 a day, of which our own warmup pings use about 2,900 per machine
+#   openai: 2M tokens a minute, which runs out before its 5,000 calls: about 2,700 tasks at 740 tokens each
+# Every worker counts only its own calls, in memory, against an equal share of these. A shared count in a file was
+# exact, but in a rush tasks waited up to a second for their turn at it.
+MACHINES = max(1, int(os.environ.get("TASKER_MACHINES") or 1))
+WORKERS = 4                 # per machine, -w in the Dockerfile
+VENDOR_LIMITS = {
+    "gemini": ((900, 60), (9400 - 2900 * MACHINES, 24 * 3600)),
+    "openai": ((2400, 60),),
+}
+_REST_AFTER_429 = 5         # seconds a worker leaves a vendor alone after it said "too many requests"
 
 def currentTime():
     # returns current local time formatted for logs as: [HH:MM:SS AM/PM]
@@ -525,6 +540,39 @@ class LLMUnavailable(Exception):
     """Both vendors failed (or timed out) on a real request."""
 
 
+_resting = {}               # vendor -> when this worker may use it again (time.monotonic)
+_calls = {vendor: deque() for vendor in VENDOR_LIMITS}      # when this worker's recent calls were made
+_calls_lock = threading.Lock()
+
+
+def _has_room(vendor: str) -> bool:
+    """Counts one call for this vendor, or says no if this worker's share of its limit is used up. A sliding
+    window: with a share of 225 a minute, there is room if the 225th last call is over a minute old."""
+    now, calls = time.monotonic(), _calls[vendor]
+    with _calls_lock:
+        if now < _resting.get(vendor, 0):
+            return False
+        for limit, seconds in VENDOR_LIMITS[vendor]:
+            share = max(1, limit // (WORKERS * MACHINES))
+            if len(calls) >= share and calls[-share] > now - seconds:
+                return False
+        calls.append(now)
+        while calls[0] < now - 24 * 3600:       # no limit looks further back
+            calls.popleft()
+    return True
+
+
+def _pick_vendor() -> tuple[str, bool]:
+    """The vendor for the next task, and whether it's overflow. Normally the active one. When that is full, the
+    other one takes the extra tasks, so both work at the same time. When both are full the active one is tried
+    anyway: our limits are lower than the real ones, and a task that may work beats one we refuse ourselves."""
+    active = _get_active_vendor()
+    other = "gemini" if active == "openai" else "openai"
+    if not _has_room(active) and _has_room(other):
+        return other, True
+    return active, False
+
+
 # pass to api
 def postRequest(username: str, userInput: dict) -> str:
     """ username only used for printing logs so i know whos adding tasks (can't see contents of task dw if anyone ends up reading for some reason)"""
@@ -534,7 +582,7 @@ def postRequest(username: str, userInput: dict) -> str:
     userTzData=userInput.get("user_tz_metadata")
 
     full_input = stringInput + " \n [USER TIMEZONE METADATA] \n" + str(userTzData)
-    vendor = _get_active_vendor()
+    vendor, overflow = _pick_vendor()
     fell_back = False
 
     try:
@@ -543,8 +591,11 @@ def postRequest(username: str, userInput: dict) -> str:
         else:
             result = _call_gemini(sysPrompt, full_input)
     except Exception as e:
-        # active vendor failed on a real request — try the other one so user isn't left hanging
+        # the vendor failed on a real request — try the other one so user isn't left hanging
         fallback = "gemini" if vendor == "openai" else "openai"
+        if 429 in (getattr(e, "status_code", None), getattr(e, "code", None)):
+            _resting[vendor] = time.monotonic() + _REST_AFTER_429
+        _has_room(fallback)         # only to count it; this is the last chance, so it's tried either way
         applog.event('llm', f"{vendor} request: {_describe_error(e)}, falling back to {fallback}", 'warn')
         fell_back = True
         try:
@@ -559,7 +610,7 @@ def postRequest(username: str, userInput: dict) -> str:
 
     internalClock = time.time() - start_time
     # rides on the request's log line; red when it was slow or needed the fallback
-    applog.note(f"{vendor} {internalClock:.2f}s" + (" via fallback" if fell_back else ""),
+    applog.note(f"{vendor} {internalClock:.2f}s" + (" via fallback" if fell_back else " overflow" if overflow else ""),
                 ok=False if fell_back or internalClock >= _SLOW_THRESHOLD else None)
 
     return result
