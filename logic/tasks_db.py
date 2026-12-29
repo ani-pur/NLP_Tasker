@@ -13,7 +13,7 @@ from logic import applog
 # Database connections per worker. Far fewer than threads is fine: a request holds one for about a millisecond,
 # and none at all while it waits for the LLM. When all are taken, the next request waits its turn. Together the
 # workers of every app on this database have to stay under Postgres's max_connections.
-DB_CONNECTIONS = 10
+DB_CONNECTIONS = 4          # per worker. Load tested: 2 to 20 are equally fast, 4 has the fewest slow answers
 _free_connections = threading.BoundedSemaphore(DB_CONNECTIONS)
 
 db_pool = ThreadedConnectionPool(

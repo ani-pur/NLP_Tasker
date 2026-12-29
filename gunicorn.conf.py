@@ -14,7 +14,7 @@
 #     and the notification runner. Keep the total under Postgres's max_connections.
 #   - Each machine picks its own LLM vendor (state in /tmp, logic/llm_vendors.py), which is fine. But they share the
 #     vendors' limits: set TASKER_MACHINES to how many there are, on all of them. Every worker also pings both
-#     vendors every 2 minutes: 4 more workers are about 2,900 more calls a day to each (VENDOR_LIMITS knows).
+#     vendors every 2 minutes: 4 more workers are about 2,900 more calls a day to each (VENDOR_LIMITS subtracts them).
 #   - The notification runner must keep running in one place only, or reminders go out twice. The Canvas sync
 #     guards itself: a second copy just stands by.
 #   - The database stays on one machine, so a second copy of the app adds capacity, not a backup.

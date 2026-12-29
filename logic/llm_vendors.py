@@ -28,14 +28,14 @@ GEMINI_TEMPERATURE = 0.1
 
 # --- how much each vendor gets before new tasks go to the other one: (calls, in how many seconds) ---
 # A bit under what the accounts allow (Dec 2026), so we move over before a task is refused:
-#   gemini: 1,000 a minute and 10,000 a day, of which our own warmup pings use about 2,900 per machine
+#   gemini: 1,000 a minute and 10,000 a day, minus our own warmup pings (720 a day from every worker)
 #   openai: 2M tokens a minute, which runs out before its 5,000 calls: about 2,700 tasks at 740 tokens each
 # Every worker counts only its own calls, in memory, against an equal share of these. A shared count in a file was
 # exact, but in a rush tasks waited up to a second for their turn at it.
 MACHINES = max(1, int(os.environ.get("TASKER_MACHINES") or 1))
-WORKERS = 4                 # per machine, -w in the Dockerfile
+WORKERS = int(os.environ.get("WEB_CONCURRENCY") or 4)     # on this machine. gunicorn starts as many as this says
 VENDOR_LIMITS = {
-    "gemini": ((900, 60), (9400 - 2900 * MACHINES, 24 * 3600)),
+    "gemini": ((900, 60), (max(500, 9400 - 720 * WORKERS * MACHINES), 24 * 3600)),
     "openai": ((2400, 60),),
 }
 _REST_AFTER_429 = 5         # seconds a worker leaves a vendor alone after it said "too many requests"
@@ -47,7 +47,7 @@ def currentTime():
 # using a custom httpx client cuz apparently a good chunk of the API "warmup" is actually just opening sockets and TLS handshakes (which add more time on top of loading the model) ((DISCLAIMER: according to gpt and gemini lol))
 # seems to work, has mostly fixed warmup issues in combination with the keep_warm_loop() implementation [defined below in module]
 
-# HTTP/2 on both vendor clients: concurrent requests in one worker share the one warm connection instead
+# HTTP/2 for openai (gemini: see below): concurrent requests in one worker share the one warm connection instead
 # of opening extra cold ones, and a request that hits _TIMEOUT can be cancelled without closing it.
 # The catch: the vendors retire an HTTP/2 connection after about an hour, and httpcore only notices a
 # server-closed HTTP/2 connection when it next uses it (for HTTP/1.1 it checks first). So each worker
@@ -67,7 +67,10 @@ gemini_api_key=os.environ.get('GEMINI_API_KEY')
 # Same keepalive treatment as openai above. Left alone, the SDK's own client drops idle connections
 # after 5s, so every warmup ping (and most real requests) would redo DNS + TCP + TLS first.
 # A separate client rather than sharing http_client: the SDK closes the client it is given when it shuts down.
-gemini_http_client=httpx.Client(http2=True, limits=httpx.Limits(max_keepalive_connections=20, keepalive_expiry=140.0)) # keepalive_expiry MUST be greater than keep_warm_loop() SLEEP
+# HTTP/1.1, so every running call has a connection to itself: with HTTP/2 the one all threads share broke under load
+# (193 times in 850 calls at 60 tasks a second), and every task on it had to be asked again. Now 0 times in 868 calls
+# at 100 a second, and the slowest 5% take 0.9 s instead of 1.6 s.
+gemini_http_client=httpx.Client(limits=httpx.Limits(max_keepalive_connections=50, keepalive_expiry=140.0)) # keepalive_expiry MUST be greater than keep_warm_loop() SLEEP
 gemini_client = genai.Client(
     api_key=gemini_api_key,
     http_options=genai.types.HttpOptions(
@@ -93,8 +96,8 @@ _SLOW_THRESHOLD = 3.0       # seconds — only colors the request log line now, 
 # active vendor simply held.
 _TRACE = os.environ.get("WARMUP_TRACE", "").lower() in ("1", "true", "yes")
 _MARGIN = 0.3               # seconds — the inactive vendor must beat the active one by more than this to win a round
-_SWAP_AFTER = 3             # consecutive rounds the inactive vendor must win before flipping
-_WIPE_AFTER = 3             # consecutive rounds the active vendor must win before erasing the inactive one's streak
+_SWAP_AFTER = max(3, WORKERS * 3 // 4)      # consecutive rounds the inactive vendor must win before flipping: about 90 seconds
+_WIPE_AFTER = _SWAP_AFTER   # consecutive rounds the active vendor must win before erasing the inactive one's streak
 # Each warmup cycle is one round between the two vendors:
 #   - inactive vendor wins if it answered more than _MARGIN faster, or the active one failed and it didn't.
 #   - otherwise the active vendor wins (including when both fail).
@@ -103,8 +106,8 @@ _WIPE_AFTER = 3             # consecutive rounds the active vendor must win befo
 #   - active-wins streak hits _WIPE_AFTER   -> wipe an unfinished inactive-wins streak.
 # Why two counters instead of "reset on any active win": one fluky round shouldn't erase
 # 2 legitimate rounds of evidence — recovery has to be sustained too.
-# Cadence note: 4 gunicorn workers share these counters under one fcntl lock, so streaks
-# accumulate across workers (effective sample interval ~30s, not 120s per worker).
+# Cadence note: all gunicorn workers share these counters under one fcntl lock, so streaks
+# accumulate across workers (with 8 workers a round every ~15s, not every 120s).
 
 
 def _claim_worker_number() -> int:
@@ -400,7 +403,7 @@ def warmupCall():
     on_new_connection = [v for v, new in (("openai", openai_new), ("gemini", gemini_new)) if new]
     unscored = bool(on_new_connection) and openai_latency is not None and gemini_latency is not None
 
-    # Single fcntl lock guards the whole read-modify-write of the streaks file so 4 workers
+    # Single fcntl lock guards the whole read-modify-write of the streaks file so the workers
     # can't race and undercount/overcount toward the swap threshold.
     lock_fd = os.open(_STREAKS_FILE + ".lock", os.O_CREAT | os.O_RDWR)
     try:
@@ -483,7 +486,7 @@ def warmupCall():
 # Warmup cost math (24/7) — now pings BOTH vendors each cycle:
 #  120s sleep => 30 calls/hour/worker => 720 calls/day/worker (per vendor)
 #  ~30-day month => 21,600 calls/month/worker (per vendor)
-#  4 workers => 86,400 warmup calls/month (per vendor), 172,800 total
+#  8 workers => 172,800 warmup calls/month (per vendor)
 #
 # OpenAI pricing: $0.40 / 1M input, $1.60 / 1M output => ~$1.3/mo
 # Gemini pricing: free tier covers warmup volume easily
