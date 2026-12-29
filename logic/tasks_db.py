@@ -246,18 +246,24 @@ def parse_moment(value):
     return moment if moment < utc_now() + timedelta(hours=25) else None
 
 
+def read_reply(reply: str) -> dict:
+    """The LLM's reply with its time and date as Python has them. Raises ValueError when no task can be made of it."""
+    fields = parse_api_response(reply)
+    name = fields.get('task_name')
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("no task name in API response")
+    fields.update(task_time=parse_time(fields.get('task_time')), due_date=parse_date(fields.get('due_date')))
+    return fields
+
+
 # add task to db
 def add_task(username: str, jsonInput: str, task_data: dict, color: str = '#FFFFFF',
              notif_time_offset=0, notif_absolute_time=None, reminder_display=None, notif_at=None):
     """Save the task in an LLM reply, with its reminders. Returns the new task id, or None if the database
     said no. Raises ValueError when the reply can't be used."""
-    sendToDb = parse_api_response(jsonInput)
-    task_name = sendToDb.get('task_name')
-    if not isinstance(task_name, str) or not task_name.strip():
-        raise ValueError("no task name in API response")
-    task_time = parse_time(sendToDb.get('task_time'))
-    task_description = sendToDb.get('task_description')
-    due_date = parse_date(sendToDb.get('due_date'))
+    sendToDb = read_reply(jsonInput)
+    task_name, task_time = sendToDb['task_name'], sendToDb['task_time']
+    task_description, due_date = sendToDb.get('task_description'), sendToDb['due_date']
 
     userInput = task_data.get('task_description')
     user_tz_metadata = task_data.get('user_tz_metadata', {})

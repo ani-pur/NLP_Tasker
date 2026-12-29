@@ -47,13 +47,13 @@ def currentTime():
 # using a custom httpx client cuz apparently a good chunk of the API "warmup" is actually just opening sockets and TLS handshakes (which add more time on top of loading the model) ((DISCLAIMER: according to gpt and gemini lol))
 # seems to work, has mostly fixed warmup issues in combination with the keep_warm_loop() implementation [defined below in module]
 
-# HTTP/2 for openai (gemini: see below): concurrent requests in one worker share the one warm connection instead
-# of opening extra cold ones, and a request that hits _TIMEOUT can be cancelled without closing it.
-# The catch: the vendors retire an HTTP/2 connection after about an hour, and httpcore only notices a
-# server-closed HTTP/2 connection when it next uses it (for HTTP/1.1 it checks first). So each worker
-# replaces its own connections every _RECONNECT_AFTER, and a call that still lands on a dead connection
-# is retried once (_with_retry).
-http_client=httpx.Client(http2=True, limits=httpx.Limits(max_keepalive_connections=20, keepalive_expiry=140.0)) # keepalive_expiry MUST be greater than keep_warm_loop() SLEEP
+# HTTP/1.1 on purpose, so every running call has a connection to itself. With HTTP/2 all threads of a worker shared
+# one, and it broke when many used it at once (ReadError, errno 11): every call on it had to be asked again. Load
+# tested at 60-100 tasks a second, shared -> own connections, slowest 5%: gemini 1.6 s -> 0.9 s, openai 2.1 s -> 1.3 s.
+# They stay open for the next calls. The vendors close idle ones sooner or later, so each worker replaces its own
+# every _RECONNECT_AFTER, and a call that still lands on a dead one is retried once (_with_retry).
+_CONNECTIONS = httpx.Limits(max_keepalive_connections=50, keepalive_expiry=140.0)   # expiry MUST be greater than keep_warm_loop() SLEEP
+http_client=httpx.Client(limits=_CONNECTIONS)
 
 # Every call to either vendor (warmup pings AND real requests) gets this timeout and no SDK
 # retries, so a dead or crawling vendor fails fast and the fallback / the user's "try again" kicks in.
@@ -67,10 +67,7 @@ gemini_api_key=os.environ.get('GEMINI_API_KEY')
 # Same keepalive treatment as openai above. Left alone, the SDK's own client drops idle connections
 # after 5s, so every warmup ping (and most real requests) would redo DNS + TCP + TLS first.
 # A separate client rather than sharing http_client: the SDK closes the client it is given when it shuts down.
-# HTTP/1.1, so every running call has a connection to itself: with HTTP/2 the one all threads share broke under load
-# (193 times in 850 calls at 60 tasks a second), and every task on it had to be asked again. Now 0 times in 868 calls
-# at 100 a second, and the slowest 5% take 0.9 s instead of 1.6 s.
-gemini_http_client=httpx.Client(limits=httpx.Limits(max_keepalive_connections=50, keepalive_expiry=140.0)) # keepalive_expiry MUST be greater than keep_warm_loop() SLEEP
+gemini_http_client=httpx.Client(limits=_CONNECTIONS)
 gemini_client = genai.Client(
     api_key=gemini_api_key,
     http_options=genai.types.HttpOptions(
@@ -301,7 +298,7 @@ def _close_idle_connections(vendor: str):
 
 def _is_dead_connection(error: Exception) -> bool:
     """True when a call failed because the kept-alive connection had already been closed by the other
-    side (Broken pipe, Connection reset, an HTTP/2 protocol error). That fails at once, and a second try
+    side (Broken pipe, Connection reset). That fails at once, and a second try
     opens a new connection. Not a timeout (a slow vendor must not get a second 3s) and not a failure to
     connect at all (DNS down, network unreachable), where trying again changes nothing."""
     cause = error.__cause__ if isinstance(error, APIConnectionError) and error.__cause__ else error
@@ -576,9 +573,19 @@ def _pick_vendor() -> tuple[str, bool]:
     return active, False
 
 
+def _ask(vendor: str, full_input: str, check) -> str:
+    result = _call_openai(sysPrompt, full_input) if vendor == "openai" else _call_gemini(sysPrompt, full_input)
+    if check:
+        check(result)
+    return result
+
+
 # pass to api
-def postRequest(username: str, userInput: dict) -> str:
-    """ username only used for printing logs so i know whos adding tasks (can't see contents of task dw if anyone ends up reading for some reason)"""
+def postRequest(username: str, userInput: dict, check=None) -> str:
+    """ username only used for printing logs so i know whos adding tasks (can't see contents of task dw if anyone ends up reading for some reason)
+
+    check raises ValueError for a reply no task can be made of. Then the other vendor is asked too: some sentences
+    trip up one of them every time. If its reply is no good either, the ValueError goes to the caller."""
 
     stringInput = "\n ### [USER INPUT BEGINS] ### \n" + str(userInput["task_description"])
     start_time=time.time()
@@ -589,23 +596,21 @@ def postRequest(username: str, userInput: dict) -> str:
     fell_back = False
 
     try:
-        if vendor == "openai":
-            result = _call_openai(sysPrompt, full_input)
-        else:
-            result = _call_gemini(sysPrompt, full_input)
+        result = _ask(vendor, full_input, check)
     except Exception as e:
         # the vendor failed on a real request — try the other one so user isn't left hanging
         fallback = "gemini" if vendor == "openai" else "openai"
         if 429 in (getattr(e, "status_code", None), getattr(e, "code", None)):
             _resting[vendor] = time.monotonic() + _REST_AFTER_429
         _has_room(fallback)         # only to count it; this is the last chance, so it's tried either way
-        applog.event('llm', f"{vendor} request: {_describe_error(e)}, falling back to {fallback}", 'warn')
+        # a ValueError quotes the reply, and that is the user's task: not in the log
+        why = "reply unusable" if isinstance(e, ValueError) else _describe_error(e)
+        applog.event('llm', f"{vendor} request: {why}, falling back to {fallback}", 'warn')
         fell_back = True
         try:
-            if fallback == "openai":
-                result = _call_openai(sysPrompt, full_input)
-            else:
-                result = _call_gemini(sysPrompt, full_input)
+            result = _ask(fallback, full_input, check)
+        except ValueError:
+            raise
         except Exception as fallback_error:
             applog.event('llm', f"{fallback} fallback too: {_describe_error(fallback_error)}", 'error')
             raise LLMUnavailable(f"{vendor} and {fallback} both failed") from fallback_error
